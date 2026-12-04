@@ -254,7 +254,9 @@ export async function buildSnapshot(state, resolveValue) {
         health: key.health ?? 'unknown',
         cooldownUntil: key.cooldownUntil ?? 0,
         cooldownLevel: key.cooldownLevel ?? 0,
-        // 限流原因标记随快照保留,恢复后余额不足密钥仍能继续参与探测调度。
+        // 限流原因标记随快照保留:它只用于展示与排查。丢了不会改变调度
+        // (放行权威是渠道开关 probeWhileLimited),但恢复后就无法解释该
+        // 密钥为何处于限流,排查成本变高。
         cooldownReason: key.cooldownReason === BALANCE_COOLDOWN_REASON ? BALANCE_COOLDOWN_REASON : '',
         value,
       })
@@ -269,6 +271,10 @@ export async function buildSnapshot(state, resolveValue) {
       keyRefValue: typeof keyRefValue === 'string' ? keyRefValue : null,
       activeKeyId: record.activeKeyId ?? null,
       rotation: normalizeRotation(record.rotation),
+      // 渠道级探测开关随快照走:它是该渠道的语义设置,换机恢复后必须一致。
+      // undefined 表示"未设置、按适配器推导默认",不能写成 false 把余额型
+      // 渠道的既有行为改掉。
+      probeWhileLimited: typeof record.probeWhileLimited === 'boolean' ? record.probeWhileLimited : undefined,
       cursor: record.cursor ?? 0,
       requestCount: record.requestCount ?? 0,
       lastRotatedAt: record.lastRotatedAt ?? 0,
@@ -328,6 +334,7 @@ export function normalizeRestoredSnapshot(raw) {
       keyRefValue: typeof record.keyRefValue === 'string' && record.keyRefValue.length > 0 ? record.keyRefValue : null,
       activeKeyId: typeof record.activeKeyId === 'string' ? record.activeKeyId : null,
       rotation: normalizeRotation(record.rotation),
+      probeWhileLimited: typeof record.probeWhileLimited === 'boolean' ? record.probeWhileLimited : undefined,
       cursor: typeof record.cursor === 'number' ? record.cursor : 0,
       requestCount: typeof record.requestCount === 'number' && record.requestCount > 0 ? record.requestCount : 0,
       lastRotatedAt: typeof record.lastRotatedAt === 'number' ? record.lastRotatedAt : 0,
@@ -399,6 +406,7 @@ export function planRestore(snapshot, currentProviders, newRef) {
       keyRef: record.keyRef,
       activeKeyId,
       rotation: record.rotation,
+      probeWhileLimited: typeof record.probeWhileLimited === 'boolean' ? record.probeWhileLimited : undefined,
       cursor: record.cursor,
       requestCount: record.requestCount,
       lastRotatedAt: record.lastRotatedAt,

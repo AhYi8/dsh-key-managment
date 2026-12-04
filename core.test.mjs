@@ -1,6 +1,7 @@
 /** core.js 的单测,使用 Node 内置 test runner(node --test)。 */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import {
   classifyStreamFailure,
   digestOf,
@@ -16,12 +17,17 @@ import {
   parseAction,
   buildProbeQueue,
   pickProbeTarget,
+  pickNextKeyId,
   requeueProbe,
   projectProvider,
   QUOTA_COOLDOWN_MS,
   BALANCE_COOLDOWN_MS,
   BALANCE_COOLDOWN_REASON,
   isSelectable,
+  isProbeEligible,
+  defaultProbeWhileLimited,
+  probeWhileLimitedOf,
+  BALANCE_ADAPTER_IDS,
   redactSecret,
   settleKeyHealth,
   sortViewKeys,
@@ -95,6 +101,22 @@ test('projectProvider 标注生效密钥、未知密钥与值缺失', () => {
   // 原引用无值 → 不标记未知。
   view = projectProvider(record, digests, null)
   assert.equal(view.unknown, null)
+
+  // 渠道级开关的投影:生效值走 probeWhileLimitedOf,并带上是否支持探测。
+  // 界面用 quotaSupported === false 决定隐藏开关,用错了会让不支持探测的
+  // 渠道也长出开关,点了必然失败。
+  const balanceView = projectProvider(record, digests, null, 'deepseek-balance')
+  assert.equal(balanceView.probeWhileLimited, true)
+  assert.equal(balanceView.quotaSupported, true)
+  const unsupported = projectProvider(record, digests, null, undefined)
+  assert.equal(unsupported.probeWhileLimited, false)
+  assert.equal(unsupported.quotaSupported, false)
+  // 显式设置优先于适配器默认。
+  record.probeWhileLimited = false
+  assert.equal(projectProvider(record, digests, null, 'deepseek-balance').probeWhileLimited, false)
+  record.probeWhileLimited = true
+  assert.equal(projectProvider(record, digests, null, 'zhipu-coding-plan').probeWhileLimited, true)
+  record.probeWhileLimited = undefined
 })
 
 test('sortViewKeys 把有效密钥排最前,生效密钥在有效组内优先', () => {
@@ -335,7 +357,7 @@ test('healthFromQuota:余额型窗口按官方可用性与余额判定', async (
   assert.equal(healthFromQuota(
     { status: 'ok', windows: [{ tier: 'balance', remainingValue: 12.34, available: true }] },
     'ok', 0, now).health, 'ok')
-  // 余额 0 → 限流,固定 3 小时冷却(余额窗口没有重置时间)。
+  // 余额 0 → 限流,固定 30 天冷却(余额窗口没有重置时间)。
   const empty = healthFromQuota(
     { status: 'ok', windows: [{ tier: 'balance', remainingValue: 0, available: false }] },
     'ok', 0, now)
@@ -594,7 +616,8 @@ test('mergeRuntimeState 保留内存里的健康判定,不被磁盘旧快照覆�
   assert.equal(merged.p1.keys[0].cooldownUntil, 999)
   // 退避级别也要带过去:否则连续限流的惩罚会在每次同步后从头开始。
   assert.equal(merged.p1.keys[0].cooldownLevel, 3)
-  // 原因标记同源保留:balance 标记丢了,余额不足密钥会在探测调度里被误跳过。
+  // 原因标记同源保留:它只用于展示与排查。余额型渠道的探测放行由
+  // probeWhileLimited 决定,标记丢了不改变调度结果,但会失去"为什么限流"的依据。
   assert.equal(merged.p1.keys[0].cooldownReason, 'balance')
   // 内存仍是 unknown(尚未探测)→ 不覆盖磁盘上已有的结论。
   assert.equal(merged.p1.keys[1].health, 'limited')
@@ -726,7 +749,7 @@ test('settleKeyHealth 探测失败时保留 balance 原因标记', () => {
     },
   }
   // 网络抖动:结论为"保持原状态",balance 标记必须原样保留——
-  // 早退比较若漏了 reason,一次抖动就会把标记静默清掉,探测调度随之误跳过。
+  // 早退比较若漏了 reason,一次抖动就会把标记静默清掉,该密钥也就失去探测通道。
   const jitter = settleKeyHealth(providers, 'p1', 'k1',
     { status: 'error', error: { kind: 'network', message: 'timeout' } }, now)
   assert.equal(jitter.changed, false)
@@ -1016,7 +1039,7 @@ test('isFallbackFailureChunk 只认终止失败块', () => {
   assert.equal(isFallbackFailureChunk({ type: 'finish', reason: null }), false)
 })
 
-test('余额窗口判定使用 3 小时冷却并带 balance 原因标记', () => {
+test('余额窗口判定使用 30 天冷却并带 balance 原因标记', () => {
   const now = 1_000_000
   const verdict = healthFromQuota({ status: 'ok', windows: [{ tier: 'balance', remainingValue: 0 }] }, 'ok', 0, now)
   assert.equal(verdict.health, 'limited')
@@ -1032,8 +1055,8 @@ test('余额窗口判定使用 3 小时冷却并带 balance 原因标记', () =>
 test('healthFromQuota:balance 密钥遇 429 改判退避时清空原因标记', () => {
   const now = 1_000_000
   // 上一轮还是余额不足,这一轮探测打了 429:健康判定切换到指数退避,
-  // balance 标记必须清空——退避冷却中的密钥不参与探测调度,残留标记
-  // 会让该语义自相矛盾。
+  // balance 标记必须清空——否则 isProbeEligible 会继续放行探测,退避冷却
+  // 形同虚设,探测请求自己接着吃 429 把退避越拉越长。
   const verdict = healthFromQuota(
     { status: 'error', error: { kind: 'rate', message: '429 Too Many Requests' } },
     'limited', 0, now, now + BALANCE_COOLDOWN_MS, BALANCE_COOLDOWN_REASON)
@@ -1063,20 +1086,188 @@ test('settleKeyHealth:余额不足结论写入 cooldownReason,恢复 ok 后清�
   assert.equal(providers.deepseek.keys[0].cooldownReason, '')
 })
 
-test('pickProbeTarget:余额不足冷却中的密钥不参与探测调度', () => {
+test('pickProbeTarget:渠道开关开启时余额不足冷却中的密钥仍参与探测调度', () => {
   const now = 1_000_000
   const providers = { deepseek: { provider: 'deepseek', keys: [{ id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: BALANCE_COOLDOWN_REASON }] } }
-  // 余额不足冷却中的密钥移到队尾跳过:全池只剩它时返回 exhausted,
-  // 冷却到期(isSelectable 放行)后自动恢复参选。
+  // 余额型渠道默认开(deepseek 解析到 deepseek-balance):30 天冷却的唯一
+  // 恢复通道就是"下一轮探测判 ok",沉在队列里等冷却到期等于冻结 30 天。
+  const adapterIdOf = () => 'deepseek-balance'
   const queue = [{ provider: 'deepseek', keyId: 'k1' }]
-  assert.ok(pickProbeTarget(queue, providers, now).exhausted)
-  assert.deepEqual(queue, [{ provider: 'deepseek', keyId: 'k1' }])
-  // 轮换同样不选中:冷却期内不可作为服务密钥。
-  assert.equal(isSelectable(providers.deepseek.keys[0], now), false)
-  // 到期后恢复参选。
   assert.deepEqual(
-    pickProbeTarget([{ provider: 'deepseek', keyId: 'k1' }], providers, now + 2000).target,
+    pickProbeTarget(queue, providers, now, adapterIdOf).target,
     { provider: 'deepseek', keyId: 'k1' })
+  // 但轮换绝不放行:不能主动切到已判没钱的密钥。
+  assert.equal(isSelectable(providers.deepseek.keys[0], now), false)
+  assert.equal(pickNextKeyId({ keys: providers.deepseek.keys, cursor: 0 }, now), undefined)
+})
+
+test('pickProbeTarget:渠道开关关闭时限流密钥完全不参与探测调度', () => {
+  const now = 1_000_000
+  const keys = [{ id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: BALANCE_COOLDOWN_REASON }]
+  // 显式关闭优先于适配器默认:余额型渠道也一样被挡——放行权威是开关,
+  // 不是密钥上的 cooldownReason 标记。
+  const providers = { deepseek: { provider: 'deepseek', probeWhileLimited: false, keys } }
+  const adapterIdOf = () => 'deepseek-balance'
+  const queue = [{ provider: 'deepseek', keyId: 'k1' }]
+  assert.ok(pickProbeTarget(queue, providers, now, adapterIdOf).exhausted)
+  // 关闭只是"不探",不是"剔除":目标必须留在队列里,否则下一轮再也轮不到。
+  assert.deepEqual(queue, [{ provider: 'deepseek', keyId: 'k1' }])
+  // 显式开启优先于适配器默认:非余额渠道也能开。
+  const on = { p1: { provider: 'p1', probeWhileLimited: true, keys: [{ id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: '' }] } }
+  assert.deepEqual(
+    pickProbeTarget([{ provider: 'p1', keyId: 'k1' }], on, now, () => 'zhipu-coding-plan').target,
+    { provider: 'p1', keyId: 'k1' })
+})
+
+test('pickProbeTarget:非余额型渠道默认不参与探测调度', () => {
+  const now = 1_000_000
+  const providers = { p1: { provider: 'p1', keys: [
+    // 429 指数退避 / 无套餐 / 调用兜底欠费:探测它们只会继续吃 429,
+    // 把退避越拉越长,默认必须继续跳过。
+    { id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: '' },
+  ] } }
+  assert.ok(pickProbeTarget([{ provider: 'p1', keyId: 'k1' }], providers, now, () => 'zhipu-coding-plan').exhausted)
+})
+
+test('isProbeEligible 由渠道开关决定,不看 cooldownReason', () => {
+  const now = 1_000_000
+  const base = { health: 'limited', cooldownUntil: now + 1000 }
+  // 开关开:冷却中也可探,与 reason 无关。
+  assert.equal(isProbeEligible({ ...base, cooldownReason: BALANCE_COOLDOWN_REASON }, now, true), true)
+  assert.equal(isProbeEligible({ ...base, cooldownReason: '' }, now, true), true)
+  // 开关关(含缺省):冷却中一律不可探,即便带着 balance 标记。
+  assert.equal(isProbeEligible({ ...base, cooldownReason: BALANCE_COOLDOWN_REASON }, now, false), false)
+  assert.equal(isProbeEligible({ ...base, cooldownReason: BALANCE_COOLDOWN_REASON }, now), false)
+  // 到期后开关无关,都恢复可探。
+  assert.equal(isProbeEligible({ ...base, cooldownReason: '' }, now + 2000, false), true)
+  // 无效与值缺失一律不可探,与开关无关。
+  assert.equal(isProbeEligible({ health: 'invalid', cooldownUntil: 0 }, now, true), false)
+  assert.equal(isProbeEligible({ health: 'limited', cooldownUntil: 0, valueMissing: true }, now, true), false)
+})
+
+test('BALANCE_COOLDOWN_MS 固定 30 天,端到端落在 30 天后', () => {
+  // 需求:余额型密钥按"不可用但可恢复"处理,冷却取 30 天。
+  // 这里必须写字面量——只断言"结果等于常量自身"的话,把常量改回 3 小时
+  // 测试依旧全绿,这次改动最大的语义变化就没有任何保护。
+  assert.equal(BALANCE_COOLDOWN_MS, 30 * 24 * 60 * 60_000)
+  assert.equal(BALANCE_COOLDOWN_MS, 2_592_000_000)
+  const now = 1_000_000
+  const verdict = healthFromQuota(
+    { status: 'ok', windows: [{ tier: 'balance', remainingValue: 0 }] }, 'ok', 0, now)
+  assert.equal(verdict.cooldownUntil - now, 2_592_000_000)
+})
+
+test('BALANCE_ADAPTER_IDS 与真实产出 balance 窗口的适配器集合一致', async () => {
+  // 判定口径是"适配器会不会产出 tier==='balance' 窗口",因为 healthFromQuota
+  // 只看窗口 tier。用源码字符串断言会被 import 语句骗过(标识符在 import 里
+  // 出现过就通过),必须真跑一遍 query()。
+  const { QUOTA_ADAPTERS } = await import('./quota/registry.js')
+  // 每个适配器一份最小可用响应,只关心 windows 里有没有 balance。
+  const fixtures = {
+    'zhipu-coding-plan': { code: 200, data: { limits: [] } },
+    'kimi-coding-plan': { data: {} },
+    'minimax-coding-plan': { base_resp: { status_code: 0 }, model_remains: [] },
+    'opencode-go': {},
+    'command-code': {},
+    'deepseek-account': {},
+    'deepseek-balance': { is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '1.00' }] },
+    'openrouter-credits': { data: { total_credits: 10, total_usage: 1 } },
+    // magpie 只认 data 数组里的卡片;kind='balance' 的卡片才产余额窗口。
+    'magpie-quotas': { data: [{ provider: 'p1', kind: 'balance', balance: '¥356.81' }] },
+  }
+  const producesBalance = []
+  for (const adapter of QUOTA_ADAPTERS) {
+    // deepseek-account 走账号会话读取(usesApiKey=false),不吃 HTTP 响应体:
+    // 单独注入 readAccountBalance 才能跑通,否则它只报 signed-out。
+    if (adapter.id === 'deepseek-account') {
+      const result = await adapter.query({
+        provider: 'deepseek-account',
+        apiKey: '',
+        readAccountBalance: async () => ({ status: 'ready', value: [{ currency: 'CNY', balance: '1.00' }] }),
+      })
+      if (Array.isArray(result?.windows) && result.windows.some(window => window?.tier === 'balance')) {
+        producesBalance.push(adapter.id)
+      }
+      continue
+    }
+    const body = fixtures[adapter.id]
+    // 新适配器必须补 fixture:漏了就让本测试红,逼作者表态它算不算余额型。
+    assert.notEqual(body, undefined, `适配器 ${adapter.id} 缺少测试响应体`)
+    let result
+    try {
+      result = await adapter.query({
+        provider: 'test',
+        baseUrl: '',
+        apiKey: 'k',
+        fetchFn: async () => ({ ok: true, status: 200, json: async () => body }),
+      })
+    } catch {
+      // 响应体不足以跑通 query 的适配器(形状不匹配)不会产出余额窗口,
+      // 视为非余额型:这类适配器的 payload 走 error/unsupported,不进
+      // healthFromQuota 的余额分支。
+      continue
+    }
+    const windows = Array.isArray(result?.windows) ? result.windows : []
+    if (windows.some(window => window?.tier === 'balance')) producesBalance.push(adapter.id)
+  }
+  // 集合相等:漏登记会让该渠道的余额密钥既不可轮换也不参与探测;
+  // 多登记会让套餐型渠道误开限流探测、把 429 退避越拉越长。
+  assert.deepEqual([...producesBalance].sort(), [...BALANCE_ADAPTER_IDS].sort())
+})
+
+test('probeWhileLimitedOf:显式设置优先,缺省按适配器推导', () => {
+  // 余额型适配器默认开。
+  assert.equal(defaultProbeWhileLimited('deepseek-balance'), true)
+  assert.equal(defaultProbeWhileLimited('deepseek-account'), true)
+  assert.equal(defaultProbeWhileLimited('zhipu-coding-plan'), false)
+  assert.equal(defaultProbeWhileLimited('kimi-coding-plan'), false)
+  assert.equal(defaultProbeWhileLimited(undefined), false)
+  // 未设置 → 走默认。
+  assert.equal(probeWhileLimitedOf({}, 'deepseek-balance'), true)
+  assert.equal(probeWhileLimitedOf({ probeWhileLimited: undefined }, 'deepseek-balance'), true)
+  assert.equal(probeWhileLimitedOf(null, 'deepseek-balance'), true)
+  // 显式设置覆盖默认,两个方向都要生效。
+  assert.equal(probeWhileLimitedOf({ probeWhileLimited: false }, 'deepseek-balance'), false)
+  assert.equal(probeWhileLimitedOf({ probeWhileLimited: true }, 'zhipu-coding-plan'), true)
+  // 非布尔脏值回落为默认,不能当成 true。
+  assert.equal(probeWhileLimitedOf({ probeWhileLimited: 'yes' }, 'zhipu-coding-plan'), false)
+})
+
+test('healthFromQuota:余额冷却不续期,避免每轮探测都判定状态变化', () => {
+  const now = 1_000_000
+  const payload = { status: 'ok', windows: [{ tier: 'balance', remainingValue: 0, available: false }] }
+  const first = healthFromQuota(payload, 'ok', 0, now)
+  assert.equal(first.cooldownUntil, now + BALANCE_COOLDOWN_MS)
+  // 第二轮仍在余额冷却中:截止时间必须原样保留。否则 settleKeyHealth 每轮
+  // 都判 changed,热路径(默认 10 秒一把)会持续全量落盘。
+  const second = healthFromQuota(payload, 'limited', 0, now + 10_000, first.cooldownUntil, BALANCE_COOLDOWN_REASON)
+  assert.equal(second.cooldownUntil, first.cooldownUntil)
+  assert.equal(second.health, 'limited')
+  assert.equal(second.cooldownReason, BALANCE_COOLDOWN_REASON)
+  // 冷却已过期(理论上不会发生,冷却 30 天)时重新起算,不留悬挂的旧值。
+  const expired = healthFromQuota(payload, 'limited', 0, now + 2000, now + 1000, BALANCE_COOLDOWN_REASON)
+  assert.equal(expired.cooldownUntil, now + 2000 + BALANCE_COOLDOWN_MS)
+  // 上一轮是 429 指数退避(无 balance 标记):必须重新起算 30 天,不能把
+  // 429 的短截止时间当成余额冷却的截止时间——写错会让"30 天"只持续 10 分钟。
+  const fromBackoff = healthFromQuota(payload, 'limited', 3, now + 5000, now + 600_000, '')
+  assert.equal(fromBackoff.cooldownUntil, now + 5000 + BALANCE_COOLDOWN_MS)
+  assert.equal(fromBackoff.level, 0)
+  assert.equal(fromBackoff.cooldownReason, BALANCE_COOLDOWN_REASON)
+  // prevReason 丢失(旧状态文件/手改/快照异常)时也不能退化成每轮续期:
+  // 判据只看"是否仍在同一段冷却里",否则截止时间永远往后滚,冷却滚不到头,
+  // 且每轮都判 changed 触发全量落盘。
+  const lostReason = healthFromQuota(payload, 'limited', 0, now + 10_000, now + 999_999, '')
+  assert.equal(lostReason.cooldownUntil, now + 999_999)
+})
+
+test('settleKeyHealth:连续余额不足第二次不再判定为变更', () => {
+  const now = 1_000_000
+  const providers = { deepseek: { provider: 'deepseek', keys: [{ id: 'k1', ref: 'R1', health: 'ok', cooldownUntil: 0, cooldownLevel: 0, cooldownReason: '' }] } }
+  const payload = { status: 'ok', windows: [{ tier: 'balance', remainingValue: 0, available: false }] }
+  assert.equal(settleKeyHealth(providers, 'deepseek', 'k1', payload, now).changed, true)
+  // 同一结论再来一轮:健康/冷却/级别/原因全部一致 → changed=false,不落盘。
+  assert.equal(settleKeyHealth(providers, 'deepseek', 'k1', payload, now + 10_000).changed, false)
+  assert.equal(providers.deepseek.keys[0].cooldownUntil, now + BALANCE_COOLDOWN_MS)
 })
 
 test('pickProbeTarget:不可探密钥移队尾,不阻塞后续可探目标', () => {

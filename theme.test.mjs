@@ -153,6 +153,71 @@ async function loadClientSource() {
   return stripComments(raw)
 }
 
+test('theme:余额型密钥在列表行内直接显示金额', async () => {
+  // 需求:余额型渠道要能在列表上直接读到余额,不必点开圆环弹窗。
+  // BalanceLabel 在组件闭包里,这里用源码断言锁住关键约定。
+  const source = await loadClientSource()
+  const start = source.indexOf('function BalanceLabel(')
+  assert.notEqual(start, -1, 'BalanceLabel 应存在于 client.js')
+  // 按下一个函数声明截断函数体:固定字符窗口会随样式增加而失效。
+  const end = source.indexOf('function remainingColor(', start)
+  assert.notEqual(end, -1, 'BalanceLabel 之后应是 remainingColor')
+  const body = source.slice(start, end)
+  // 余额型才渲染:非余额渠道不能长出空的金额标签。
+  assert.match(body, /if \(balance === undefined\) return null/)
+  // 金额必须走 formatAmount,不能自己拼单位(单位只有 cny/usd 两种)。
+  assert.match(body, /formatAmount\(balance\.value, balance\.unit\)/)
+  // 余额不足/透支要显眼:沿用圆环同一套错误色。
+  assert.match(body, /empty \? STATUS_COLOR\.error : STATUS_COLOR\.success/)
+  // 名称与金额之间必须有可见分隔:贴在一起会读成 "Key_1¥5.92" 一个串。
+  assert.match(body, /borderLeft: '1px solid var\(--dsw-alias-border-l2\)'/)
+  assert.match(body, /display: 'inline-flex'/)
+  // 行内必须真正引用它,否则组件只是死代码。
+  assert.match(source, /h\(BalanceLabel, \{ balance: keyBalance/)
+})
+
+test('theme:无效密钥默认不进入渲染列表,并提供展开入口', async () => {
+  // 需求:密钥很多时,失效密钥默认隐藏;但不能自动删除(误判会丢密钥),
+  // 因此必须留一个可展开的入口。
+  const source = await loadClientSource()
+  // 默认收起。
+  assert.match(source, /const \[showInvalidKeys, setShowInvalidKeys\] = useState\(false\)/)
+  // 过滤发生在渲染清单上,而不是从池里删除数据。
+  assert.match(source, /const listedKeys = showInvalidKeys \? allKeys : allKeys\.filter\(key => key\.health !== 'invalid'\)/)
+  assert.match(source, /const visibleKeys = listedKeys\.slice\(0, visibleKeyCount\)/)
+  // 折叠行引用文案并真的有切换行为。
+  assert.match(source, /t\('showInvalidKeys', \{ count: invalidKeys\.length \}\)/)
+  assert.match(source, /t\('hideInvalidKeys', \{ count: invalidKeys\.length \}\)/)
+  // 分页总数必须按过滤后的清单算,否则触底判据会以为还有更多页。
+  assert.match(source, /const total = listedKeys\.length/)
+  // 弹层翻转判定的分母也必须是过滤后的清单:keyIndex 是 listedKeys 的下标,
+  // 拿全量 current.keys.length 做分母会让判定整体偏移(前几行就向上翻)。
+  assert.match(source, /const flip = keyIndex >= Math\.ceil\(listedKeys\.length \/ 2\)/)
+  // 清单派生必须早于使用(useEffect 里用了 listedKeys):声明晚于使用会踩 TDZ。
+  const derivedAt = source.indexOf('const listedKeys =')
+  const effectUsesListed = source.indexOf('const total = listedKeys.length')
+  assert.ok(derivedAt !== -1 && effectUsesListed !== -1)
+  assert.ok(derivedAt < effectUsesListed, 'listedKeys 必须在被 useEffect 使用前声明')
+})
+
+test('theme:冷却倒计时含天数档,30 天不会渲染成 720h', async () => {
+  // formatReset 在组件闭包里,取出它需要重构(超出本次需求)。这里用源码
+  // 断言锁住三件事:存在天数档、阈值是 48 小时、分钟向上取整。
+  // 余额型冷却变成 30 天后,只按小时换算会显示成 "720h 0m",看不出这是
+  // "按不可用处理";而向下取整会让 10 秒显示成 "0m"(读起来像已到期)。
+  const source = await loadClientSource()
+  const start = source.indexOf('function formatReset(')
+  assert.notEqual(start, -1, 'formatReset 应存在于 client.js')
+  const body = source.slice(start, start + 900)
+  // 阈值必须是 48 小时(2 天):更小的阈值会让"47h"这类短冷却也走天数档。
+  assert.match(body, /minutes >= 48 \* 60/)
+  // 分钟必须向上取整,否则剩余不足 1 分钟会显示成 0m。
+  assert.match(body, /Math\.ceil\(diff \/ 60_000\)/)
+  // 天数档输出 d 与 h 两段,且小时位先 ceil 再拆天(避免 48h59m 少报成 2d 0h)。
+  assert.match(body, /\}d \$\{/)
+  assert.match(body, /Math\.ceil\(minutes \/ 60\)/)
+})
+
 test('theme:客户端半区引用的主题令牌全部在宿主令牌白名单内', async () => {
   const source = await loadClientSource()
   // 不转小写,严格按原样比对。CSS 自定义属性区分大小写:

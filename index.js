@@ -20,6 +20,8 @@ import { dirname, join } from 'node:path'
 import { createClient as createWebdavClient } from 'webdav'
 import z from '@deepseek-ai/schemastery'
 import { probeKey } from './quota-bridge.js'
+import { resolveQuotaAdapter } from './quota/registry.js'
+import { withCatalogBaseUrl } from './quota/credentials.js'
 import {
   backupsToDelete,
   backupFileName,
@@ -369,6 +371,60 @@ export function apply(ctx, config) {
     return profile !== null && typeof profile === 'object' ? profile : undefined
   }
 
+  /** 适配器 id 缓存:键为 provider,值为 { settings, adapterId }。 */
+  const adapterIdCache = new Map()
+
+  /**
+   * 渠道 → 额度适配器 id 的解析(供"余额型"判定与探测放行使用)。
+   *
+   * 规则必须与 quota-bridge 里真实探测的那次解析一致:那里用 record.provider
+   * 加上目录/profile 的 baseURL 去 resolveQuotaAdapter,这里照抄同一输入,
+   * 否则会出现"界面显示是余额型、实际探测走另一条适配器"的分裂。
+   *
+   * 结果按 provider 缓存,以 settings 快照对象身份失效:profileOf 内部走
+   * settings.describe(),而那是遍历全部 profile 条目、逐条 JSON.stringify
+   * 并序列化 schema 的重操作。view() 与每 3 秒一次的 probeStatus 都会按
+   * 渠道调用本函数,不缓存就是每个渠道每次刷新都重付一遍全量描述的代价。
+   *
+   * @returns 适配器 id;不支持探测时返回 undefined
+   */
+  function quotaAdapterIdOf(provider) {
+    const record = recordOf(provider)
+    if (record === undefined) return undefined
+    const cached = adapterIdCache.get(provider)
+    // settings 快照换过(设置页保存、注入补齐)就重算;快照没换说明
+    // describe 的结果不会变,直接复用。
+    if (cached !== undefined && cached.settings === settings) return cached.adapterId
+    const baseURL = profileOf(provider)?.baseURL
+    const resolved = withCatalogBaseUrl(record.provider, {
+      ...(typeof baseURL === 'string' && baseURL !== '' ? { baseUrl: baseURL } : {}),
+    })
+    const adapter = resolveQuotaAdapter({
+      provider: record.provider,
+      ...(resolved.baseUrl !== undefined ? { baseUrl: resolved.baseUrl } : {}),
+    })
+    const adapterId = adapter?.id
+    adapterIdCache.set(provider, { settings, adapterId })
+    return adapterId
+  }
+
+  /**
+   * 设置"限流中是否继续参与探测调度"(渠道级)。
+   *
+   * 立即落盘,不做防抖:这是低频人工操作,漏写的代价(重启后设置丢失)
+   * 比一次写盘大得多。探测队列不重建——调度每轮实时读 state.providers,
+   * 开关下一轮自然生效,被关掉的渠道密钥回队尾等待。
+   *
+   * 返回 view() 而不带 focus:开关在每个渠道行上都有,客户端拿到 focus
+   * 会切走当前选中渠道(setProvider),随后点"删除"就删到别的渠道去了。
+   */
+  async function setProbeWhileLimited(provider, value) {
+    const record = requireRecord(provider)
+    record.probeWhileLimited = value
+    await persist()
+    return view()
+  }
+
   /** 余额快照落盘:原子写 + 串行化,失败只留日志(快照可重建,不值得打断请求)。 */
   let quotaTail = Promise.resolve()
   async function persistQuota() {
@@ -464,7 +520,7 @@ export function apply(ctx, config) {
    * 不可选的密钥会被跳过,得到的就是"如果现在出发,先探哪把"。
    */
   function peekNextTarget() {
-    const { target } = pickProbeTarget([...probeQueue], state.providers, Date.now())
+    const { target } = pickProbeTarget([...probeQueue], state.providers, Date.now(), quotaAdapterIdOf)
     return target
   }
 
@@ -541,7 +597,7 @@ export function apply(ctx, config) {
           await sleep(5_000)
           continue
         }
-        const { target, exhausted } = pickProbeTarget(probeQueue, state.providers, Date.now())
+        const { target, exhausted } = pickProbeTarget(probeQueue, state.providers, Date.now(), quotaAdapterIdOf)
         if (exhausted) {
           // 全池不可探(空池/全部 invalid/全部冷却中):休眠一个间隔再扫,
           // 不得空转打满 CPU;冷却到期后密钥自然恢复参选。
@@ -842,7 +898,8 @@ export function apply(ctx, config) {
       key.cooldownUntil = Date.now() + QUOTA_COOLDOWN_MS
       key.cooldownLevel = 0
       // 调用兜底的欠费维持 10 分钟冷却且不带 balance 标记:与探测判定路径
-      // 区分开,这类密钥冷却期内不参与探测调度,到期后由探测重新判定。
+      // 区分开——只有探测判定的余额不足才在冷却期内继续参与探测调度
+      // (那是它唯一的恢复通道),兜底判定的这类密钥到期后由探测重新判定。
       key.cooldownReason = ''
     }
     return true
@@ -1056,7 +1113,7 @@ export function apply(ctx, config) {
     const providers = []
     for (const record of Object.values(state.providers)) {
       const { digests, current } = await digestSnapshot(record)
-      providers.push(projectProvider(record, digests, current))
+      providers.push(projectProvider(record, digests, current, quotaAdapterIdOf(record.provider)))
     }
     const available = [...directory.values()]
       .filter(entry => !entry.managed)
@@ -1155,6 +1212,8 @@ export function apply(ctx, config) {
     // 备份会读取磁盘状态上传;恢复会覆盖本地池,两者都必须先以磁盘为准。
     'backupNow',
     'backupRestore',
+    // 渠道开关也会写状态:不先同步磁盘,陈旧实例会把它认为的旧值写回去。
+    'setProbeWhileLimited',
   ])
 
   /**
@@ -1223,6 +1282,10 @@ export function apply(ctx, config) {
           ...(body.intervalMs !== undefined ? { intervalMs: body.intervalMs } : {}),
           ...(body.requests !== undefined ? { requests: body.requests } : {}),
         })
+      case 'setProbeWhileLimited':
+        if (!provider) throw new Error('缺少 provider')
+        if (typeof body.probeWhileLimited !== 'boolean') throw new Error('probeWhileLimited 必须是布尔值')
+        return setProbeWhileLimited(provider, body.probeWhileLimited)
       case 'rotateNow':
         if (!provider) throw new Error('缺少 provider')
         // 返回完整视图:客户端把响应当作全量状态渲染,缺字段会崩。

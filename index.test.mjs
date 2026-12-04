@@ -191,6 +191,34 @@ test('index.js:probeStatus 返回空闲与队列剩余数(探测关闭时无在�
   })
 })
 
+test('index.js:setProbeWhileLimited 写入视图并落盘,类型校验失败不改状态', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withAdoptableProvider(ctx, credentials)
+    const api = apiOf(ctx, disposers)
+    await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+
+    // 缺省值来自适配器推导:minimax 是套餐型,默认关闭。
+    const before = await api({ action: 'getState' })
+    assert.equal(before.providers[0].probeWhileLimited, false)
+    assert.equal(before.providers[0].quotaSupported, true)
+
+    const on = await api({ action: 'setProbeWhileLimited', provider: 'minimax-cn', probeWhileLimited: true })
+    assert.equal(on.ok, true)
+    assert.equal(on.providers[0].probeWhileLimited, true)
+    // 落盘后再读一次:不能只在内存里生效。
+    const reread = await api({ action: 'getState' })
+    assert.equal(reread.providers[0].probeWhileLimited, true)
+
+    // 类型校验分支:必须是布尔值;被拒后设置保持原值。
+    const rejected = await api({ action: 'setProbeWhileLimited', provider: 'minimax-cn', probeWhileLimited: 'yes' })
+    assert.notEqual(rejected.ok, true)
+    assert.match(String(rejected.error), /probeWhileLimited 必须是布尔值/)
+    const after = await api({ action: 'getState' })
+    assert.equal(after.providers[0].probeWhileLimited, true)
+  })
+})
+
 test('index.js:手动使用后游标同步,轮换从生效密钥的下一把开始', async () => {
   await withTempProfile(async (dir, disposers) => {
     const { ctx, credentials } = mockCtx(disposers)
@@ -375,8 +403,8 @@ test('index.js:额度/欠费失败标 limited 并冷却,不拉黑密钥', async 
     assert.equal(failed.health, 'limited')
     assert.equal(failed.limited, true)
     assert.ok(failed.cooldownUntil > Date.now())
-    // 兜底欠费不带 balance 标记:与探测判定的余额不足区分开,
-    // 冷却期内不参与探测调度(避免残留标记把语义弄混)。
+    // 兜底欠费不带 balance 标记:它不属于探测判定的余额不足,
+    // 标记只用于展示限流原因,不参与探测调度的放行判断。
     assert.equal(failed.cooldownReason ?? '', '')
   })
 })

@@ -112,6 +112,11 @@ export function newProviderRecord(provider, displayName, settingsNs, keyRef) {
     activeKeyId: null,
     /** 自动轮换配置(以供应商池为分组单位)。 */
     rotation: normalizeRotation(undefined),
+    /**
+     * 限流状态下是否继续参与后台探测调度。undefined 表示"未设置",
+     * 由余额型判定推导默认值(见 defaultProbeWhileLimited)。
+     */
+    probeWhileLimited: undefined,
     /** 轮转游标:下一把候选在 keys 里的位置。 */
     cursor: 0,
     /** 当前生效密钥自上次轮换以来服务的请求数。 */
@@ -119,6 +124,58 @@ export function newProviderRecord(provider, displayName, settingsNs, keyRef) {
     /** 上次轮换的时间戳;0 表示从未轮换。 */
     lastRotatedAt: 0,
   }
+}
+
+/**
+ * 余额型适配器集合:这些适配器会产出 tier='balance' 窗口。
+ *
+ * 判定必须按适配器而不是供应商名:deepseek-official 走 deepseek-balance,
+ * 而 deepseek-account 也产 tier='balance' 窗口,两者的恢复语义一致
+ * (充值后余额立即恢复,没有任何窗口重置时间可等)。
+ *
+ * openrouter-credits(Math.max(0, total-usage))与 magpie-quotas(kind='balance'
+ * 卡片)同样产出余额窗口,同样没有重置时间:漏掉它们会让额度归零的密钥
+ * 既不可轮换也不参与探测,充值后要干等到 30 天冷却结束。
+ *
+ * deepseek-account 也产余额窗口,但它是账号登录型(usesApiKey=false,无
+ * apiKeyEnv):scan() 阶段就被排除,永远进不了密钥池。清单里保留它是为了
+ * 让"产出余额窗口的适配器"这一集合保持完整——真被纳管时它会恒报
+ * signed-out(probeKey 不注入 readAccountBalance),落进"保持原状"分支,
+ * 因此它只会维持既有结论、不会把密钥误判成可恢复。
+ *
+ * 与 quota/adapters 下的适配器 id 一一对应;那张表是外部编译产物,
+ * 因此这里维护一份只读清单,由单测锁定两者不漂移。
+ */
+export const BALANCE_ADAPTER_IDS = Object.freeze([
+  'deepseek-balance',
+  'deepseek-account',
+  'openrouter-credits',
+  'magpie-quotas',
+])
+
+/**
+ * 该渠道的限流密钥默认是否继续参与探测调度。
+ *
+ * 余额型为真:它与"套餐窗口"不同,充值即刻可用,冷却期内不探测就没有
+ * 任何恢复通道,只能干等冷却到期(30 天)。其余供应商为假:探测请求本身
+ * 会继续吃 429 / 无套餐错误,只会把退避越拉越长。
+ *
+ * @param adapterId 渠道解析到的额度适配器 id;undefined 表示不支持探测
+ */
+export function defaultProbeWhileLimited(adapterId) {
+  return BALANCE_ADAPTER_IDS.includes(adapterId)
+}
+
+/**
+ * 渠道的"限流中仍探测"生效值:显式设置优先,否则按适配器推导默认。
+ * @param record 纳管记录(或视图投影)
+ * @param adapterId 该渠道解析到的额度适配器 id;undefined 表示不支持探测
+ */
+export function probeWhileLimitedOf(record, adapterId) {
+  if (record !== null && typeof record === 'object' && typeof record.probeWhileLimited === 'boolean') {
+    return record.probeWhileLimited
+  }
+  return defaultProbeWhileLimited(adapterId)
 }
 
 /**
@@ -144,6 +201,9 @@ export function normalizeState(raw) {
         keyRef: record.keyRef,
         activeKeyId: typeof record.activeKeyId === 'string' ? record.activeKeyId : null,
         rotation: normalizeRotation(record.rotation),
+        // 旧状态文件没有这个字段:保持 undefined,让适配器默认值接管,
+        // 余额型渠道升级后自动延续"限流中仍探测"的既有行为。
+        probeWhileLimited: typeof record.probeWhileLimited === 'boolean' ? record.probeWhileLimited : undefined,
         cursor: typeof record.cursor === 'number' ? record.cursor : 0,
         requestCount: typeof record.requestCount === 'number' && record.requestCount > 0 ? record.requestCount : 0,
         lastRotatedAt: typeof record.lastRotatedAt === 'number' ? record.lastRotatedAt : 0,
@@ -265,13 +325,14 @@ export function validateProbeConfig(patch) {
 }
 
 /**
- * 投影单个供应商的对外视图。
+ * 视图投影:把池内记录投影成界面可直接渲染的形状。
  *
  * @param record 纳管记录
  * @param digests Map<poolRef, digest> 池内各凭据引用的值摘要(宿主预解析)
  * @param current 供应商原始引用当前值摘要与尾号;null 表示原引用无值
+ * @param adapterId 该渠道解析到的额度适配器 id;undefined 表示不支持探测
  */
-export function projectProvider(record, digests, current) {
+export function projectProvider(record, digests, current, adapterId) {
   const byDigest = new Map()
   for (const key of record.keys) {
     const digest = digests.get(key.ref)
@@ -286,6 +347,12 @@ export function projectProvider(record, digests, current) {
     provider: record.provider,
     displayName: record.displayName,
     keyCount: record.keys.length,
+    /**
+     * 限流中是否继续参与探测调度(生效值:显式设置优先,否则按适配器推导)。
+     */
+    probeWhileLimited: probeWhileLimitedOf(record, adapterId),
+    /** 该渠道是否支持余额探测(解析不到适配器时为假,开关无意义)。 */
+    quotaSupported: adapterId !== undefined,
     activeKeyId,
     /** 自动轮换配置与计数,供界面展示与设置。 */
     rotation: normalizeRotation(record.rotation),
@@ -398,9 +465,10 @@ const NO_PLAN_TEXT = /不存在\s*coding\s*plan|no\s+coding[\s_-]?plan|coding[\s
  * - ok 且所有窗口用量 <100%      → ok(有效)
  * - ok 但存在 100% 用尽的窗口    → limited(限流),冷却到窗口重置时间
  * - ok 但余额窗口不可用(余额 ≤0 或 is_available=false)
- *                                → limited,固定 3 小时冷却,冷却期内不参与
- *                                  探测调度(cooldownReason='balance' 仅为
- *                                  标注限流原因,供展示与排查)
+ *                                → limited,固定 30 天冷却,冷却期内不参与
+ *                                  轮换但继续参与探测调度(cooldownReason=
+ *                                  'balance' 既标注限流原因,也是探测放行
+ *                                  的依据)
  * - 探测错误 kind=rate / 429     → limited,指数退避冷却
  * - 探测错误 kind=auth / 无凭据  → invalid(无效)
  * - 其它错误(parse/network)     → 保持原状态(健康状态与冷却时间都不动)
@@ -427,9 +495,24 @@ export function healthFromQuota(payload, prev, prevLevel, now, prevCooldown = 0,
     const overdrawn = windows.find(w => w?.tier === 'balance' && (
       w.available === false || (typeof w.remainingValue === 'number' && w.remainingValue <= 0)))
     if (overdrawn !== undefined) {
-      // 余额没有重置时间,给固定 3 小时冷却;冷却期内不参与探测调度,
-      // 到期恢复参选后由下一轮探测重新判定(中途充值也只能等冷却走完)。
-      return { health: 'limited', cooldownUntil: now + BALANCE_COOLDOWN_MS, level: 0, cooldownReason: BALANCE_COOLDOWN_REASON }
+      // 余额没有重置时间,给固定 30 天冷却;轮换跳过但探测继续调度,
+      // 充值后的下一轮探测会判 ok 恢复参选。
+      // 已处于余额冷却中时不续期:settleKeyHealth 把 cooldownUntil 变化
+      // 视为"状态变了",每轮探测都推到 now+30 天会让热路径每轮全量落盘,
+      // 白白磨损磁盘。截止时间只在首次判定或从 ok 跌回时写入。
+      //
+      // 判据只用"仍在同一段冷却里"(截止时间还没到),不看 prevReason:
+      // 标记是展示字段,旧状态文件、手改、快照异常都可能把它清空,一清空
+      // 就会退化成"每轮续期"——冷却永远滚不到头,还每轮触发落盘。
+      // 上一轮若是 429 退避,它带 level>0,由下面 level 归零的判定兜住:
+      // level 一变化就会覆盖 cooldownUntil,不会被误当成余额冷却保留。
+      const keepCooldown = prev === 'limited' && prevCooldown > now && (prevLevel ?? 0) === 0
+      return {
+        health: 'limited',
+        cooldownUntil: keepCooldown ? prevCooldown : now + BALANCE_COOLDOWN_MS,
+        level: 0,
+        cooldownReason: BALANCE_COOLDOWN_REASON,
+      }
     }
     const exhausted = windows.filter(w => typeof w.usedPercent === 'number' && w.usedPercent >= 100)
     if (exhausted.length > 0) {
@@ -488,8 +571,8 @@ export function settleKeyHealth(providers, provider, keyId, payload, now) {
   if (key === undefined) return { changed: false, health: 'unknown' }
   const verdict = healthFromQuota(payload, key.health ?? 'unknown', key.cooldownLevel ?? 0, now, key.cooldownUntil ?? 0, key.cooldownReason ?? '')
   // 退避级别与限流原因也要比较:级别封顶后冷却时长可能相同,但级别仍在增长,
-  // 漏判会让级别不落盘,退避重新从低级别开始;原因标记决定余额不足密钥能否
-  // 继续参与探测调度,漏判同样会让该语义丢失。
+  // 漏判会让级别不落盘,退避重新从低级别开始;原因标记只用于展示与排查,
+  // 漏判会让界面丢失"为什么限流"的依据。
   if (key.health === verdict.health
     && (key.cooldownUntil ?? 0) === verdict.cooldownUntil
     && (key.cooldownLevel ?? 0) === verdict.level
@@ -517,14 +600,21 @@ export const QUOTA_COOLDOWN_MS = 10 * 60_000
 /**
  * 「余额不足/透支」的固定冷却时长(仅探测判定路径)。
  *
- * 余额是账户级状态,10 分钟内不会有变化,过短只会带来无意义的重复探测;
- * 但也不该像 invalid 那样永久拉黑——充值后应自动恢复。取 3 小时的同时,
- * 这类密钥带 cooldownReason='balance' 标记,仍持续参与后台探测调度,
- * 到期或中途充值恢复都由下一轮探测重新判定,无需等冷却走完。
+ * 取 30 天的语义是「按不可用处理,但不拉黑」:余额是账户级状态,充值时机
+ * 完全不可预测,与其给一个短冷却反复判定,不如明确「轮换不得选它」到底。
+ *
+ * 恢复通道不是等冷却到期,而是探测:这类密钥带 cooldownReason='balance'
+ * 标记,轮换跳过它(isSelectable);冷却期内能否继续探测由渠道开关
+ * probeWhileLimited 决定(余额型渠道默认开),充值后下一轮探测判 ok
+ * 即恢复参选,无需等 30 天走完。
+ *
+ * 已知边界:探测关闭(quotaProbe=false)时没有恢复通道,只能等 30 天到期
+ * 重新参选,期间轮换可能切到余额不足的密钥,再由调用兜底标 10 分钟冷却。
  */
-export const BALANCE_COOLDOWN_MS = 3 * 60 * 60_000
+export const BALANCE_COOLDOWN_MS = 30 * 24 * 60 * 60_000
 
-/** 限流原因标记:「余额不足/透支」(探测判定)。当前仅作状态标注,供展示与排查。 */
+/** 限流原因标记:「余额不足/透支」(探测判定)。仅作展示与排查标注:
+ * 冷却期内能否继续探测由渠道开关 probeWhileLimited 决定,不看这个标记。 */
 export const BALANCE_COOLDOWN_REASON = 'balance'
 
 /**
@@ -639,8 +729,12 @@ export function isFallbackFailureChunk(chunk) {
 }
 
 /**
- * 轮换与探测调度共用的候选判定:无效密钥跳过;限流密钥(含余额不足)在
- * 冷却期内跳过(到期自动恢复参选,由下一轮探测重新判定)。
+ * 轮换候选判定:无效密钥跳过;限流密钥(含余额不足)在冷却期内跳过
+ * (到期自动恢复参选)。
+ *
+ * 余额不足的密钥**故意**不放行:轮换不该主动切到已判没钱的密钥。
+ * 它的恢复只由后台探测驱动(见 isProbeEligible),因此这里必须继续按
+ * health/cooldownUntil 硬挡,不能因为带了 balance 标记就放行。
  *
  * 注意 valueMissing 只存在于**视图投影**(projectProvider 产出),
  * 池内原始记录没有这个字段——轮换路径上"值已被外部删除"的密钥由
@@ -650,6 +744,24 @@ export function isSelectable(key, now) {
   if (key.valueMissing === true) return false
   if (key.health === 'invalid') return false
   if (key.health === 'limited' && Number(key.cooldownUntil) > now) return false
+  return true
+}
+
+/**
+ * 探测调度的候选判定:与轮换判定 isSelectable 分离。
+ *
+ * 差别只有一处:该渠道开着"限流中仍探测"(probeWhileLimited)时,冷却中的
+ * 限流密钥照样可探。余额型渠道默认开启——它的冷却没有重置时间可等,充值后
+ * 只能靠下一次探测恢复,不探测等于冻结到冷却到期。其余渠道默认关闭:探测
+ * 请求本身会继续吃 429 / 无套餐错误,只会把退避越拉越长。
+ *
+ * 注意放行权威是该渠道的显式设置,**不是**密钥上的 cooldownReason:
+ * 用户把余额渠道的开关关掉时,标记仍留着,但探测必须停。
+ */
+export function isProbeEligible(key, now, probeWhileLimited = false) {
+  if (key.valueMissing === true) return false
+  if (key.health === 'invalid') return false
+  if (key.health === 'limited' && Number(key.cooldownUntil) > now && probeWhileLimited !== true) return false
   return true
 }
 
@@ -724,18 +836,30 @@ export function buildProbeQueue(providers) {
  * 从队首选出下一个可探测的目标(原位修改队列)。
  *
  * - 密钥已被删除(凭据无主):从队列剔除,继续找下一个;
- * - 密钥不可探(isSelectable 为假:invalid 或限流冷却中,含余额不足):
- *   移到队尾跳过,不消耗探测等待;到期后自动恢复参选;
+ * - 密钥不可探(isProbeEligible 为假:invalid,或限流冷却中且该渠道没开
+ *   "限流中仍探测"):移到队尾跳过,不消耗探测等待;到期后自动恢复参选;
+ * - 渠道开着"限流中仍探测"时(余额型默认开),冷却中的限流密钥照样可探:
+ *   它们不可轮换,但必须先探到"充值已到账"才能恢复,不能沉在队列里干等;
  * - 整条队列扫完都没有可探目标(全池 invalid/冷却中/空池):
  *   返回 exhausted,让宿主休眠一轮再扫,避免空转打满 CPU。
  *
  * @param queue 探测队列(原位修改)
  * @param providers 当前内存态的供应商集合
  * @param now 当前时间戳
+ * @param adapterIdOf 渠道 → 额度适配器 id 的解析函数;缺省表示不支持探测
+ *   (此时按"未开启"处理,与旧行为一致)
  * @returns {{target?: {provider, keyId}, exhausted?: boolean}}
  */
-export function pickProbeTarget(queue, providers, now) {
+export function pickProbeTarget(queue, providers, now, adapterIdOf) {
   if (!Array.isArray(queue)) return { exhausted: true }
+  /** 本轮内按渠道缓存适配器解析结果,避免同一渠道的密钥重复解析。 */
+  const adapterIds = new Map()
+  const adapterIdOfCached = provider => {
+    if (!adapterIds.has(provider)) {
+      adapterIds.set(provider, typeof adapterIdOf === 'function' ? adapterIdOf(provider) : undefined)
+    }
+    return adapterIds.get(provider)
+  }
   let scanned = 0
   while (scanned < queue.length) {
     const target = queue.shift()
@@ -747,7 +871,10 @@ export function pickProbeTarget(queue, providers, now) {
       // 密钥或整个供应商已被删除:不回队,队列长度收缩。
       continue
     }
-    if (!isSelectable(key, now)) {
+    // 同一渠道的多把密钥共用一次适配器解析:adapterIdOf 要读全量设置快照,
+    // 在扫描循环里按密钥重复调用会放大成 O(该渠道密钥数) 次 describe。
+    const adapterId = adapterIdOfCached(record.provider)
+    if (!isProbeEligible(key, now, probeWhileLimitedOf(record, adapterId))) {
       // 不可探:移到队尾,下次轮到时若已过冷却即可参与调度。
       queue.push(target)
       scanned += 1

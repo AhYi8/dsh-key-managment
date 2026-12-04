@@ -222,6 +222,52 @@ test('backup:快照往返保留 balance 原因标记并清洗非法值', async (
   assert.equal(plan.providers.p1.keys[0].cooldownReason, '')
 })
 
+test('backup:快照往返保留渠道级 probeWhileLimited,未设置仍是 undefined', async () => {
+  const state = normalizeState({
+    providers: {
+      // k1 显式开启、k2 显式关闭、p2 未设置(必须仍是 undefined,
+      // 否则恢复后余额型渠道的默认值会被 false 覆盖掉)。
+      p1: { provider: 'p1', keyRef: 'P1_KEY', probeWhileLimited: true, keys: [{ id: 'k1', alias: 'Key_1', ref: 'REF_A' }] },
+      p2: { provider: 'p2', keyRef: 'P2_KEY', probeWhileLimited: false, keys: [{ id: 'k2', alias: 'Key_1', ref: 'REF_B' }] },
+      p3: { provider: 'p3', keyRef: 'P3_KEY', keys: [{ id: 'k3', alias: 'Key_1', ref: 'REF_C' }] },
+    },
+  })
+  const snapshot = await buildSnapshot(state, async (ref) => `sk-${ref}`)
+  assert.equal(snapshot.providers.p1.probeWhileLimited, true)
+  assert.equal(snapshot.providers.p2.probeWhileLimited, false)
+  assert.equal(snapshot.providers.p3.probeWhileLimited, undefined)
+
+  // 恢复侧同样保留三态,并经 planRestore 传到最终记录上。
+  const restored = normalizeRestoredSnapshot({
+    version: 1,
+    providers: {
+      p1: { provider: 'p1', keyRef: 'P1_KEY', keyRefValue: 'sk-origin', probeWhileLimited: true, keys: [{ id: 'k1', alias: 'Key_1', value: 'sk-1' }] },
+      p2: { provider: 'p2', keyRef: 'P2_KEY', keyRefValue: 'sk-origin', probeWhileLimited: 'yes', keys: [{ id: 'k2', alias: 'Key_1', value: 'sk-2' }] },
+    },
+  })
+  assert.equal(restored.providers.p1.probeWhileLimited, true)
+  // 非布尔脏值不当成 true,回落为"未设置"。
+  assert.equal(restored.providers.p2.probeWhileLimited, undefined)
+  const plan = planRestore(restored, {}, provider => newPoolRef(provider))
+  assert.equal(plan.providers.p1.probeWhileLimited, true)
+  assert.equal(plan.providers.p2.probeWhileLimited, undefined)
+})
+
+test('normalizeState 保留 probeWhileLimited 三态并丢弃非布尔值', () => {
+  const state = normalizeState({
+    providers: {
+      p1: { keyRef: 'R', probeWhileLimited: true, keys: [] },
+      p2: { keyRef: 'R', probeWhileLimited: false, keys: [] },
+      p3: { keyRef: 'R', probeWhileLimited: 'true', keys: [] },
+      p4: { keyRef: 'R', keys: [] },
+    },
+  })
+  assert.equal(state.providers.p1.probeWhileLimited, true)
+  assert.equal(state.providers.p2.probeWhileLimited, false)
+  assert.equal(state.providers.p3.probeWhileLimited, undefined)
+  assert.equal(state.providers.p4.probeWhileLimited, undefined)
+})
+
 test('planRestore 生成新引用、覆盖原引用、清理被移除供应商', () => {
   const snapshot = normalizeRestoredSnapshot({
     version: 1,

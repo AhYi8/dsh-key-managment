@@ -162,6 +162,67 @@ window.__ModuleLoader__.load({
     /** 窄屏布局上下文:面板子树内共享"手机布局"状态,控件免逐层传参。 */
     const NarrowContext = React.createContext(false)
 
+    /**
+     * 渠道级的"限流中仍参与探测调度"开关(迷你开关按钮)。
+     *
+     * 用按钮而不是 input[type=checkbox]:渠道行只有一行高度,原生勾选框会把
+     * 行高撑开、与右侧图标基线错位;这里自绘轨道+滑块,尺寸与 IconButton 对齐。
+     * 语义靠 aria-pressed 暴露,读屏与 title 都能读到当前状态。
+     */
+    function ProbeToggle(props) {
+      const narrow = useContext(NarrowContext)
+      const trackWidth = narrow ? 34 : 28
+      const trackHeight = narrow ? 18 : 16
+      const knob = trackHeight - 4
+      const on = props.checked === true
+      return h('button', {
+        type: 'button',
+        title: props.title,
+        'aria-label': props.title,
+        // 开关语义:aria-pressed 用字符串是 React 的既有要求(布尔值会被
+        // 渲染成 "true"/"false" 之外的形态);读屏据此播报"已按下/未按下"。
+        'aria-pressed': on ? 'true' : 'false',
+        disabled: props.busy,
+        onMouseDown: event => event.stopPropagation(),
+        onClick: event => { event.stopPropagation(); props.onToggle() },
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          flex: '0 0 auto',
+          width: trackWidth,
+          height: trackHeight,
+          padding: 2,
+          // 宿主没有全局 box-sizing 重置:不显式声明的话 28x16 + padding 会
+          // 渲染成 32x20,与同行 IconButton(26x26)不等高,行内基线错位。
+          boxSizing: 'border-box',
+          borderRadius: trackHeight / 2,
+          // 关闭态用中性描边而不是叠加层:interactive-bg-active 是半透明叠加,
+          // 亮色下成 ≈#e9eaec,配白色旋钮对比度只有 1.12:1,旋钮几乎看不见。
+          border: `1px solid ${on ? 'transparent' : 'var(--dsw-alias-border-l2)'}`,
+          cursor: props.busy ? 'default' : 'pointer',
+          opacity: props.busy ? 0.5 : 1,
+          // 开启=探测语义(可用色);关闭=中性轨道,不抢删除按钮的视觉。
+          background: on ? 'var(--dsw-alias-state-success-primary)' : 'transparent',
+          transition: 'background 120ms ease, opacity 120ms ease',
+        },
+      },
+      h('span', {
+        style: {
+          display: 'block',
+          width: knob,
+          height: knob,
+          borderRadius: '50%',
+          // 旋钮跟随开关语义:开在绿底上用前景白,关在透明底上用主文字色,
+          // 两种主题下都能看清位置。
+          background: on
+            ? 'var(--dsw-alias-label-primary-foreground)'
+            : 'var(--dsw-alias-label-tertiary)',
+          transform: on ? `translateX(${trackWidth - knob - 6}px)` : 'translateX(0)',
+          transition: 'transform 120ms ease, background 120ms ease',
+        },
+      }))
+    }
+
     /** 纯图标、无边框按钮:悬停有 title 提示;可选 onMouseDown 供弹层触发器防抖。 */
     function IconButton(props) {
       // 触控目标:窄屏加到 32px,满足手机可点性;桌面保持 26px 紧凑布局。
@@ -379,6 +440,44 @@ window.__ModuleLoader__.load({
       return `${value < 0 ? '-' : ''}${symbol}${text}`
     }
 
+    /**
+     * 余额行内标签:把余额金额直接显示在密钥名后面,不再需要点开圆环弹窗。
+     *
+     * 只在余额型渠道出现(balanceWindowOf 返回 undefined 时不渲染),因此
+     * 套餐型渠道的行完全不受影响。颜色与圆环同一套语义:不足/透支用错误色,
+     * 可用用成功色,让"没钱"在列表里一眼可见。
+     *
+     * 金额本身是读数不是按钮,所以用 span 而不是 Chip:后者的圆角描边会把
+     * 它画成"状态徽章",与旁边的生效中/限流徽章抢视觉。
+     */
+    function BalanceLabel(props) {
+      const balance = props.balance
+      if (balance === undefined) return null
+      const empty = isBalanceEmpty(balance)
+      const text = formatAmount(balance.value, balance.unit)
+      return h('span', {
+        // 悬停给出完整语义:金额 + 是否可用(负数/透支时尤其需要解释)。
+        title: empty ? `${text} · ${props.t('quotaBalanceEmpty')}` : `${props.t('quota')} ${text}`,
+        style: {
+          // inline-flex 而不是行内 span:行内元素的 border/padding 不参与行高
+          // 计算,竖线会比文字矮一截、且宽度会多算进 flex 布局。
+          display: 'inline-flex',
+          alignItems: 'center',
+          flex: 'none',
+          boxSizing: 'border-box',
+          fontSize: 11,
+          fontVariantNumeric: 'tabular-nums',
+          whiteSpace: 'nowrap',
+          // 左侧竖线与名称隔开:金额紧贴名称时会连成一个字符串(Key_1¥5.92),
+          // 读不出哪部分是哪部分。分隔线用最轻的层级色,不参与强调。
+          paddingLeft: 6,
+          marginLeft: 4,
+          borderLeft: '1px solid var(--dsw-alias-border-l2)',
+          color: empty ? STATUS_COLOR.error : STATUS_COLOR.success,
+        },
+      }, text)
+    }
+
     /** 剩余额度的分档色:剩余 <10% 红、<30% 黄、否则绿。 */
     function remainingColor(remaining) {
       if (remaining === undefined) return 'var(--dsw-alias-label-tertiary)'
@@ -401,7 +500,16 @@ window.__ModuleLoader__.load({
       if (typeof ms !== 'number' || !Number.isFinite(ms)) return '-'
       const diff = ms - Date.now()
       if (diff <= 0) return '-'
-      const minutes = Math.round(diff / 60_000)
+      // 向上取整到分钟:还剩 10 秒时显示"1m"而不是"0m"(0m 读起来像已到期)。
+      const minutes = Math.ceil(diff / 60_000)
+      // 余额型冷却可达 30 天:只按小时换算会显示成"720h 0m",加大天数档
+      // 便于一眼看出这是"按不可用处理"而不是几分钟后会重试。
+      // 拆分时小时位用 ceil 到小时再取余:否则 48h59m 会被舍成"2d 0h"
+      // 少报 59 分钟;30 天差 1 分也不该显示成"29d 23h"。
+      if (minutes >= 48 * 60) {
+        const hours = Math.ceil(minutes / 60)
+        return `${Math.floor(hours / 24)}d ${hours % 24}h`
+      }
       return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`
     }
 
@@ -687,6 +795,16 @@ window.__ModuleLoader__.load({
             overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
           },
         }, `${entry.displayName}(${entry.keyCount})`),
+        // 限流中是否继续参与探测调度(渠道级开关)。
+        // 余额型渠道默认开:它的冷却没有重置时间可等,探测是唯一恢复通道;
+        // 其余默认关:探测请求自己会继续吃 429,把退避越拉越长。
+        // 不支持探测(解析不到适配器)的渠道不显示这个开关。
+        entry.quotaSupported === false ? null : h(ProbeToggle, {
+          checked: entry.probeWhileLimited === true,
+          busy: props.busy,
+          title: props.t('probeWhileLimitedTip'),
+          onToggle: () => props.onToggleProbeLimited(entry.provider, entry.probeWhileLimited !== true),
+        }),
         h(IconButton, {
           icon: 'unlink',
           title: props.t('removeProvider'),
@@ -818,6 +936,8 @@ window.__ModuleLoader__.load({
       const [refreshingKey, setRefreshingKey] = useState(null)
       /** 密钥列表已渲染条数:分页展示,滚动触底时追加一页。 */
       const [visibleKeyCount, setVisibleKeyCount] = useState(KEY_PAGE_SIZE)
+      /** 是否展开显示无效密钥。默认收起:失效密钥会把列表撑满。 */
+      const [showInvalidKeys, setShowInvalidKeys] = useState(false)
       /** 密钥列表滚动容器:切换供应商时把滚动位置复位到顶部。 */
       const keyListRef = useRef(null)
       const mounted = useRef(true)
@@ -879,10 +999,20 @@ window.__ModuleLoader__.load({
       // 不复位页数与滚动位置的话,新列表一进来就贴着底部,轻滚即触发"下一页"。
       useLayoutEffect(() => {
         setVisibleKeyCount(KEY_PAGE_SIZE)
+        // 展开状态也回到默认收起:切换渠道后重新面对一堆无效密钥没有意义。
+        setShowInvalidKeys(false)
         if (keyListRef.current !== null) keyListRef.current.scrollTop = 0
       }, [provider])
 
       const current = state?.providers?.find(entry => entry.provider === provider) ?? null
+
+      // 密钥清单派生:分页、折叠行、行内渲染都用这几份,必须在使用前算好。
+      // 无效密钥默认不进入渲染清单:密钥多起来后,已失效的密钥会把列表撑满,
+      // 真正在用的那把反而要翻很久。它们仍留在池里(不自动删除,避免误判丢
+      // 密钥),由列表顶部的折叠行暴露数量,展开后照常可以手动删除。
+      const allKeys = current ? current.keys : []
+      const invalidKeys = allKeys.filter(key => key.health === 'invalid')
+      const listedKeys = showInvalidKeys ? allKeys : allKeys.filter(key => key.health !== 'invalid')
 
       // 数据变化后若仍停在列表底部,补一页。
       // 典型场景:恰好加载完一整页(或全部)时停在底部新增密钥——已渲染行没变,
@@ -892,7 +1022,8 @@ window.__ModuleLoader__.load({
       // tab 也进依赖:设置页签期间列表被 display:none(量不到布局)而跳过,
       // 切回密钥池页签时靠它重做一次判定,避免停留在"旧底部"的列表卡住不补页。
       useEffect(() => {
-        const total = current?.keys.length ?? 0
+        // 同样按已渲染清单算:无效密钥隐藏时不参与分页,否则会多补出空页。
+        const total = listedKeys.length
         if (visibleKeyCount >= total) return
         if (!isNearListBottom(keyListRef.current)) return
         setVisibleKeyCount(count => Math.min(count + KEY_PAGE_SIZE, total))
@@ -965,6 +1096,7 @@ window.__ModuleLoader__.load({
           t,
           onSelect: setProvider,
           onRemove: (name) => act('removeProvider', { provider: name }),
+          onToggleProbeLimited: (name, next) => act('setProbeWhileLimited', { provider: name, probeWhileLimited: next }),
         })
         : null
 
@@ -1000,15 +1132,15 @@ window.__ModuleLoader__.load({
         content)
       }
 
-      // 密钥列表:每行 = 名称 + 生效中标签 + 按钮组(圆环/使用/改名/删除)
-      // 分页:只把前 visibleKeyCount 条交给渲染。keys 已由服务端按有效性排好序,
-      // 切片不改变顺序、也不改 keyIndex 语义(仍是总列表下标,行内弹层翻转判定照旧)。
-      const visibleKeys = current ? current.keys.slice(0, visibleKeyCount) : []
+      // 密钥列表:每行 = 名称 + 余额 + 生效中/限流标签 + 按钮组(圆环/使用/改名/删除)
+      // 分页:只把前 visibleKeyCount 条交给渲染。allKeys/invalidKeys/listedKeys
+      // 在上面统一派生(分页与折叠行共用),这里只做切片。
+      const visibleKeys = listedKeys.slice(0, visibleKeyCount)
       // 滚动触底后追加一页。纯前端切片:全量密钥已在 state 里,无需分页请求;
       // 到末页时函数式更新返回原值,React 会跳过重渲染,不会产生空页。
       const handleKeyListScroll = (event) => {
         if (!isNearListBottom(event.currentTarget)) return
-        const total = current?.keys.length ?? 0
+        const total = listedKeys.length
         setVisibleKeyCount(count => (count >= total ? count : Math.min(count + KEY_PAGE_SIZE, total)))
       }
       const keyRows = current
@@ -1046,7 +1178,15 @@ window.__ModuleLoader__.load({
             return h('div', { key: key.id, style: rowStyle }, input, okButton, cancelButton)
           }
           const nameLabel = h('span', {
-            style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            style: {
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              // 名称可压缩、金额不可压缩:余额型渠道金额必须始终可见,
+              // 名称过长时让名称自己出省略号(minWidth:0 是 flex 子项能收缩的前提)。
+              flex: '0 1 auto',
+              minWidth: 0,
+            },
             title: key.alias,
           }, key.alias + valueNote(key))
           const activeChip = key.id === current.activeKeyId && current.unknown === null
@@ -1056,6 +1196,9 @@ window.__ModuleLoader__.load({
           // 余额型窗口为 0 时显示"余额不足",避免把"账户没钱"误报成"限流"。
           const keyBalance = balanceWindowOf(quotas[key.id])
           const keyBalanceEmpty = isBalanceEmpty(keyBalance)
+          // 余额金额直接显示在名称后面:余额型渠道不必点开圆环弹窗才能看到钱。
+          // 复用上面已经算好的 keyBalance,不重复解析 payload。
+          const balanceLabel = h(BalanceLabel, { balance: keyBalance, t })
           const healthInfo = {
             ok: { label: t('healthOk'), color: STATUS_COLOR.success },
             limited: {
@@ -1070,8 +1213,11 @@ window.__ModuleLoader__.load({
           const healthChip = key.limited || key.health === 'invalid' || key.health === 'unknown'
             ? h(Chip, { label: healthInfo.label, color: healthInfo.color })
             : null
-          // 列表后半段的行,弹层向上翻,避免被滚动面板底部裁掉。
-          const flip = keyIndex >= Math.ceil(current.keys.length / 2)
+            // 列表后半段的行,弹层向上翻,避免被滚动面板底部裁掉。
+            // 分母必须用**已渲染清单**的长度:无效密钥被隐藏后,keyIndex 是
+            // listedKeys 的下标,拿全量 current.keys.length 做分母会让判定整体
+            // 偏移,前几行的弹层也会向上翻。
+            const flip = keyIndex >= Math.ceil(listedKeys.length / 2)
           const ring = h(QuotaRing, {
             payload: quotas[key.id],
             alias: key.alias,
@@ -1117,12 +1263,50 @@ window.__ModuleLoader__.load({
           }, ring, useButton, renameButton, deleteConfirm, deleteButton)
           return h('div', { key: key.id, style: rowStyle },
             nameLabel,
+            balanceLabel,
             activeChip,
             healthChip,
             h('div', { style: { flex: 1 } }),
             buttons)
         })
         : null
+
+      // 无效密钥折叠行:默认收起时列表只剩可用密钥,这一行说明"还有 N 个
+      // 失效密钥没显示",并给出一键展开。全部密钥都失效时 keyRows 为空,
+      // 这一行就是唯一入口——没有它整张列表看起来是空的。
+      const invalidToggle = invalidKeys.length > 0
+        ? h('button', {
+          type: 'button',
+          onClick: () => setShowInvalidKeys(value => !value),
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '3px 4px',
+            border: 'none',
+            borderRadius: 8,
+            background: 'transparent',
+            color: 'var(--dsw-alias-label-tertiary)',
+            fontSize: 11,
+            cursor: 'pointer',
+            textAlign: 'left',
+          },
+        },
+        // 图标只有 chevron 一个(默认朝下):展开时旋转 180° 表示"可收起",
+        // 不为一个折叠行新增图标路径。
+        h('span', {
+          style: {
+            display: 'inline-flex',
+            flex: 'none',
+            transform: showInvalidKeys ? 'rotate(180deg)' : 'none',
+            transition: 'transform 120ms ease',
+          },
+        }, h(Icon, { name: 'chevron', size: 11 })),
+        h('span', null, showInvalidKeys
+          ? t('hideInvalidKeys', { count: invalidKeys.length })
+          : t('showInvalidKeys', { count: invalidKeys.length })))
+        : null
+      const keyListRows = h(React.Fragment, null, invalidToggle, keyRows)
 
       // 添加单条密钥:密钥 + 名称 + “添加密钥”按钮
       // 手机:密钥输入框独占一行,名称与按钮一行——单行三控件在窄屏会被挤到不可用。
@@ -1427,7 +1611,9 @@ window.__ModuleLoader__.load({
           if (currentBlock) poolChildren.push(currentBlock)
           // 密钥列表:固定高度区域,超出在内部滚动但不显示滚动条;
           // 分页渲染,滚动触底自动追加下一页。
-          if (keyRows) {
+          // 判据用 keyListRows 而不是 keyRows:全部密钥都失效时正常行是空的,
+          // 但折叠行仍要显示,否则列表区整块消失、无从展开。
+          if (keyListRows) {
             // WebKit 不认 scrollbarWidth,需注入 ::-webkit-scrollbar 规则隐藏滚动条。
             poolChildren.push(h('style', null, '.dkm-key-list::-webkit-scrollbar{display:none}'))
             poolChildren.push(h('div', {
@@ -1445,7 +1631,7 @@ window.__ModuleLoader__.load({
                 // 行间距与面板原有 gap 保持一致:行本身不带外边距。
                 gap: 8,
               },
-            }, keyRows))
+            }, keyListRows))
           }
           poolChildren.push(addKeyBlock)
           poolChildren.push(batchBlock)
@@ -2181,6 +2367,9 @@ window.__ModuleLoader__.load({
         rename: '改名',
         delete: '删除',
         removeProvider: '取消纳管',
+        showInvalidKeys: '显示 {count} 个无效密钥',
+        hideInvalidKeys: '收起 {count} 个无效密钥',
+        probeWhileLimitedTip: '限流中仍参与探测：开启后该渠道的限流密钥继续被后台探测，充值或冷却结束后自动恢复；关闭则等到冷却到期',
         empty: '还没有纳管的供应商,点击右上角刷新扫描',
         noValue: '未保存密钥值',
         active: '生效中',
@@ -2275,6 +2464,9 @@ window.__ModuleLoader__.load({
         rename: 'Rename',
         delete: 'Delete',
         removeProvider: 'Unmanage',
+        probeWhileLimitedTip: 'Probe while limited: keep probing this channel keys that are rate-limited, so they recover once topped up or cooled down; off means wait for the cooldown to expire',
+        showInvalidKeys: 'Show {count} invalid keys',
+        hideInvalidKeys: 'Hide {count} invalid keys',
         empty: 'No managed providers yet; click refresh to scan',
         noValue: 'No key saved',
         active: 'Active',
