@@ -9,8 +9,8 @@
  * base URL no host table can enumerate. The adapter claims the `magpie`
  * route key directly; every other unknown route is resolved by
  * {@link MagpieDetector} (the gateway's `GET /v1` hello answers
- * `{"name":"magpie"}`), which the quota service consults when the
- * registry finds nothing — see quota-service.ts.
+ * `{"name":"magpie"}`). 本插件不做这一步探测:注册表无人认领时直接返回
+ * unsupported——见 quota-bridge.js 里 resolveQuotaAdapter 的分支。
  *
  * Model scoping: magpie's model ids are `provider/model`, so the model
  * the asking session uses names the card(s) to show — the account(s) of

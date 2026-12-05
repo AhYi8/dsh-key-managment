@@ -8,7 +8,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from './index.js'
@@ -49,13 +49,15 @@ async function withTempProfile(fn) {
 
 /**
  * 造一套最小可用的宿主 ctx。
- * 插件用到:credentials / llm / webServer / settings / effect / inject / on。
+ * 插件用到:credentials / llm / webServer / connection / settings / effect / inject / on。
  */
 function mockCtx(disposers) {
   const credentials = new Map()
   const warnings = []
   /** llm/stream 的处理器:测试里手动触发瀑布的第二段。 */
   const handlers = new Map()
+  /** 每次准入调用收到的入参,供"准入看到的是原始请求"类断言。 */
+  const admissions = []
   const ctx = {
     credentials: {
       async resolve(ref) {
@@ -68,6 +70,17 @@ function mockCtx(disposers) {
       async listConfigurableProviders() { return [] },
     },
     webServer: { register() { /* 宿主 API 路由 */ } },
+    /**
+     * 宿主准入服务。默认全部放行:绝大多数用例测的是密钥池逻辑,
+     * 不该被准入判定干扰;准入本身的用例会自行替换。
+     * 入参原样记录:插件必须把原始请求交给宿主,不能裁剪成空壳。
+     */
+    connection: {
+      admit(req) {
+        admissions.push(req)
+        return { peer: { id: 'test-peer' } }
+      },
+    },
     settings: { describe() { return [] } },
     configEditor: undefined,
     /** effect:执行回调并登记清理函数(插件用它注册定时器与监听器)。 */
@@ -76,9 +89,23 @@ function mockCtx(disposers) {
       disposers.push(() => { if (typeof dispose === 'function') dispose() })
       return () => { if (typeof dispose === 'function') dispose() }
     },
-    /** inject:插件用它取 settings/configEditor,这里直接回调一次。 */
+    /**
+     * inject:复刻 Cordis 的真实语义——只有请求的每个服务都存在时才回调,
+     * 否则返回空清理函数。若无视 names 一律回调,就测不出"少注入一个服务
+     * 会让路由在没有准入能力时挂出去"这类事故。
+     * connection 用 getter 取值,复刻插件"逐请求重新求值"的写法。
+     */
     inject(names, callback) {
-      return callback({ settings: ctx.settings, configEditor: undefined })
+      const scope = {
+        settings: ctx.settings,
+        configEditor: undefined,
+        webServer: ctx.webServer,
+        effect: ctx.effect,
+        get connection() { return ctx.connection },
+      }
+      const missing = names.filter(name => scope[name] === undefined)
+      if (missing.length > 0) return () => {}
+      return callback(scope)
     },
     /** on:捕获 llm/stream 处理器,供兜底用例手动驱动瀑布。 */
     on(event, handler) {
@@ -95,7 +122,7 @@ function mockCtx(disposers) {
   Object.defineProperty(ctx, 'warn', {
     get() { throw new Error('cannot get property "warn" without inject') },
   })
-  return { ctx, credentials, warnings, handlers }
+  return { ctx, credentials, warnings, handlers, admissions }
 }
 
 /**
@@ -113,21 +140,40 @@ function apiOf(ctx, disposers, config = {}) {
   apply(ctx, { quotaProbe: false, fairProbeIntervalSec: 3600, ...config })
   ctx.webServer.register = original
 
-  return async (body) => {
+  /**
+   * 原样返回状态码与载荷,供准入相关用例断言。
+   *
+   * req/res 的 mock 补齐了实现用到的全部成员:pause/destroy(请求体超限时
+   * 调用)、res.end 的第二参回调(413 分支靠它保证客户端收到响应)。
+   * 缺任一个都会让实现抛错,测出来的就不是真实行为。
+   */
+  const callRaw = async (body, init = {}) => {
     let payload
+    let status
+    let headers
     await handler({
-      method: 'POST',
+      method: init.method ?? 'POST',
       on(event, cb) {
-        if (event === 'data') cb(Buffer.from(JSON.stringify(body)))
+        if (event === 'data') cb(Buffer.from(init.rawBody ?? JSON.stringify(body)))
         if (event === 'end') cb()
       },
-      headers: {},
+      headers: init.headers ?? {},
+      pause() { /* 超限后暂停读取 */ },
+      destroy() { /* 响应写完再断开连接 */ },
     }, {
-      writeHead() { /* 忽略 */ },
-      end(data) { payload = JSON.parse(data) },
+      writeHead(code, responseHeaders) { status = code; headers = responseHeaders },
+      end(data, cb) {
+        if (data !== undefined) payload = JSON.parse(data)
+        if (typeof cb === 'function') cb()
+      },
     })
-    return payload
+    return { status, payload, headers }
   }
+
+  /** 绝大多数用例只关心 JSON 结果,这里只要载荷。 */
+  const call = async body => (await callRaw(body)).payload
+  call.raw = callRaw
+  return call
 }
 
 /** 让目录里有一个可纳管的供应商(带 API Key 类型凭据)。 */
@@ -645,5 +691,316 @@ test('index.js:并发请求撞同一把密钥只换一次', async () => {
     const keys = state.providers[0].keys
     assert.equal(keys.find(key => key.id === first.id).health, 'invalid')
     assert.equal(keys.find(key => key.id !== first.id).health, 'unknown')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// API 路由的宿主准入
+//
+// 这条路由能加密钥、删密钥、恢复备份、改配置,而 webServer.register 本身
+// 不附带任何访问校验。用例覆盖:放行、两种拒绝、宿主答不上来、以及
+// OPTIONS 预检也必须先过准入(否则简单请求可以绕过预检直打 dispatch)。
+// ---------------------------------------------------------------------------
+
+test('index.js:准入放行后动作正常执行', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withAdoptableProvider(ctx, credentials)
+    const api = apiOf(ctx, disposers)
+
+    const { status, payload } = await api.raw({ action: 'adoptProvider', provider: 'minimax-cn' })
+    assert.equal(status, 200)
+    assert.equal(payload.ok, true)
+  })
+})
+
+test('index.js:准入拒绝时返回该状态码且动作不执行', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withAdoptableProvider(ctx, credentials)
+    // 准入判定走一个可变开关。插件逐请求重新求值 connection(见
+    // admissionOf(() => webCtx.connection)),所以换判定结果即可生效。
+    let allowed = false
+    ctx.connection = {
+      admit() {
+        return allowed ? { peer: { id: 'test-peer' } } : { rejection: 403 }
+      },
+    }
+    const api = apiOf(ctx, disposers)
+
+    const denied = await api.raw({ action: 'adoptProvider', provider: 'minimax-cn' })
+    assert.equal(denied.status, 403)
+    assert.equal(denied.payload.ok, false)
+    // 只看内存视图不够:纳管会先写凭据再落盘,若实现改成"先执行后回滚",
+    // 光看 getState 是查不出来的。这里直接查最靠前的副作用——凭据库里
+    // 有没有留下池内引用。
+    assert.equal(
+      [...credentials.keys()].some(ref => ref.startsWith('KEYMGR_')),
+      false,
+      '被拒请求不该在凭据库留下池内引用',
+    )
+    // 落盘文件同样不能有供应商记录。文件在"从未落过盘"时本就不存在,
+    // 那正好说明没有写入——按空状态处理,而不是当成测试失败。
+    const diskText = await readFile(join(dir, 'key-managment-state.json'), 'utf8').catch(() => null)
+    if (diskText !== null) {
+      assert.deepEqual(JSON.parse(diskText).providers, {})
+    }
+  })
+})
+
+test('index.js:准入要求登录时返回 401', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    ctx.connection = { admit() { return { rejection: 401 } } }
+    const api = apiOf(ctx, disposers)
+
+    const { status } = await api.raw({ action: 'getState' })
+    assert.equal(status, 401)
+  })
+})
+
+test('index.js:OPTIONS 预检同样要过准入,不放行就不到 204', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    ctx.connection = { admit() { return { rejection: 403 } } }
+    const api = apiOf(ctx, disposers)
+
+    // 跨域页面用简单请求绕过预检的前提是预检无条件 204。
+    // 现在预检被准入挡住,这条路走不通。
+    const { status } = await api.raw({}, { method: 'OPTIONS' })
+    assert.equal(status, 403)
+  })
+})
+
+test('index.js:准入放行时 OPTIONS 正常回 204', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    const api = apiOf(ctx, disposers)
+
+    const { status } = await api.raw({}, { method: 'OPTIONS' })
+    assert.equal(status, 204)
+  })
+})
+
+test('index.js:宿主准入自己抛错时回 503,不放行', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    ctx.connection = { admit() { throw new Error('boom') } }
+    const api = apiOf(ctx, disposers)
+
+    const { status, payload } = await api.raw({ action: 'getState' })
+    assert.equal(status, 503)
+    assert.equal(payload.ok, false)
+  })
+})
+
+test('index.js:准入返回既无 peer 也无 rejection 时回 503', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    ctx.connection = { admit() { return {} } }
+    const api = apiOf(ctx, disposers)
+
+    const { status } = await api.raw({ action: 'getState' })
+    assert.equal(status, 503)
+  })
+})
+
+test('index.js:peer 为 null 不算放行', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    ctx.connection = { admit() { return { peer: null } } }
+    const api = apiOf(ctx, disposers)
+
+    const { status } = await api.raw({ action: 'getState' })
+    assert.equal(status, 503)
+  })
+})
+
+test('index.js:peer 是假值(0 / 空串 / false)不算放行', async () => {
+  // 判定只认对象型 peer。宿主只产出 PeerScope 对象,所以这些值只可能来自
+  // 伪造或异常实现——它们必须走"答不上来",而不是被当成放行。
+  for (const peer of [0, '', false]) {
+    await withTempProfile(async (dir, disposers) => {
+      const { ctx } = mockCtx(disposers)
+      ctx.connection = { admit() { return { peer } } }
+      const api = apiOf(ctx, disposers)
+
+      const { status } = await api.raw({ action: 'getState' })
+      assert.equal(status, 503, `peer=${JSON.stringify(peer)} 应判为 503`)
+    })
+  }
+})
+
+test('index.js:不在白名单内的 rejection 状态码回 503,不透传非法值', async () => {
+  // 透传 0 / 1000 会让 res.writeHead 抛 ERR_HTTP_INVALID_STATUS_CODE,
+  // 那个异常发生在 headers 尚未发出时,最终被宿主兜成 400——真实原因丢失。
+  for (const rejection of [0, 999, 1000, 1.5, '401', null]) {
+    await withTempProfile(async (dir, disposers) => {
+      const { ctx } = mockCtx(disposers)
+      ctx.connection = { admit() { return { rejection } } }
+      const api = apiOf(ctx, disposers)
+
+      const { status } = await api.raw({ action: 'getState' })
+      assert.equal(status, 503, `rejection=${String(rejection)} 应判为 503`)
+    })
+  }
+})
+
+test('index.js:宿主 admit 改成异步时判 503 且不产生未处理拒绝', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    // 宿主演进成 async admit 的情形:方向必须是 fail-closed,而不是放行。
+    let rejected = false
+    const onRejection = () => { rejected = true }
+    // 用 on + finally 卸载:once 在正常路径下永不触发,监听器会挂到进程
+    // 结束,之后任何用例真实发生的 unhandledRejection 都被它吞掉。
+    process.on('unhandledRejection', onRejection)
+    ctx.connection = {
+      admit() { return Promise.reject(new Error('async verdict')) },
+    }
+    try {
+      const api = apiOf(ctx, disposers)
+      const { status } = await api.raw({ action: 'getState' })
+      assert.equal(status, 503)
+      // 给事件循环一轮,让潜在的 unhandledRejection 有机会触发。
+      await new Promise(resolve => setTimeout(resolve, 20))
+      assert.equal(rejected, false, '被拒的 Promise 必须被吞掉,不能变成未处理拒绝')
+    } finally {
+      process.off('unhandledRejection', onRejection)
+    }
+  })
+})
+
+test('index.js:路由只在同时注入 webServer 与 connection 的 fiber 上挂载', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    // 记录插件申请的注入名:少写一个,路由就会在没有准入能力时挂出去。
+    let requested
+    const originalInject = ctx.inject
+    ctx.inject = (names, callback) => {
+      if (names.includes('webServer')) requested = names
+      return originalInject.call(ctx, names, callback)
+    }
+    apply(ctx, { quotaProbe: false, fairProbeIntervalSec: 3600 })
+    assert.ok(requested !== undefined, '插件应当申请路由相关的注入')
+    assert.deepEqual([...requested].sort(), ['connection', 'webServer'])
+  })
+})
+
+test('index.js:准入检查拿到的是原始请求,不是裁剪后的空壳', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, admissions } = mockCtx(disposers)
+    const api = apiOf(ctx, disposers)
+    const headers = { origin: 'https://evil.example', 'content-type': 'text/plain' }
+
+    await api.raw({ action: 'getState' }, { headers })
+
+    // 实现把整个 req 交给 admit(宿主内部按 method/url 扩展判断时才不会
+    // 静默放行)。若有人把它改回 { headers: {} } 一个空壳,这里会红。
+    assert.equal(admissions.length, 1, '每个请求恰好问一次准入')
+    assert.deepEqual(admissions[0].headers, headers)
+    assert.equal(admissions[0].method, 'POST')
+  })
+})
+
+test('index.js:准入判定逐请求重新求值,替换 connection 服务立即生效', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    const api = apiOf(ctx, disposers)
+    assert.equal((await api.raw({ action: 'getState' })).status, 200)
+
+    // 换掉服务对象本身(不是换判定结果):插件若在挂载时缓存了 connection,
+    // 这里仍会放行。真实场景是对应"服务重载/fiber 失活"。
+    ctx.connection = { admit() { return { rejection: 403 } } }
+    assert.equal(
+      (await api.raw({ action: 'getState' })).status,
+      403,
+      '准入判定必须逐请求读服务,不能缓存挂载时的对象',
+    )
+  })
+})
+
+test('index.js:text/plain 简单请求同样要过准入,拒绝后凭据不被写入', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withAdoptableProvider(ctx, credentials)
+    // 这正是本次要防的攻击面:跨域页面用 text/plain 发"简单请求"绕过预检。
+    // 替换服务时仍要自己记录入参——默认实现才做记录,这里覆盖掉了它。
+    const seen = []
+    ctx.connection = {
+      admit(req) {
+        seen.push(req)
+        return { rejection: 403 }
+      },
+    }
+    const api = apiOf(ctx, disposers)
+
+    const { status } = await api.raw({ action: 'adoptProvider', provider: 'minimax-cn' }, {
+      headers: { origin: 'https://evil.example', 'content-type': 'text/plain' },
+    })
+
+    assert.equal(status, 403)
+    // 准入必须看到 Origin 才能做围栏判定;看不到就无从拒绝。
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].headers.origin, 'https://evil.example')
+    assert.equal(credentials.size, 1, '只有用例自己预置的那把,没被追加池内引用')
+  })
+})
+
+test('index.js:rejection 409 属于合法判定,原样透传', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    ctx.connection = { admit() { return { rejection: 409 } } }
+    const api = apiOf(ctx, disposers)
+
+    const { status } = await api.raw({ action: 'getState' })
+    assert.equal(status, 409)
+  })
+})
+
+test('index.js:准入通过但 method 既非 POST 也非 OPTIONS 时回 405 且不派发', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    const api = apiOf(ctx, disposers)
+
+    const { status, payload } = await api.raw({ action: 'getState' }, { method: 'GET' })
+    assert.equal(status, 405)
+    assert.match(String(payload.error), /仅支持 POST/)
+  })
+})
+
+test('index.js:准入通过但请求体不是合法 JSON 时回 400', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    const api = apiOf(ctx, disposers)
+
+    // rawBody 直接给一段坏 JSON:同一份数据既是 data 块也是 end 的载荷。
+    const { status, payload } = await api.raw({}, { rawBody: '{"action":' })
+    assert.equal(status, 400)
+    assert.match(String(payload.error), /合法 JSON/)
+  })
+})
+
+test('index.js:准入通过但请求体超过 1 MiB 时回 413', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    const api = apiOf(ctx, disposers)
+
+    // 上限是 1 MiB(见实现里的 MAX_BODY_BYTES),多给 1 字节即可越界。
+    const oversized = 'x'.repeat(1024 * 1024 + 1)
+    const { status, payload } = await api.raw({}, { rawBody: oversized })
+    assert.equal(status, 413)
+    assert.match(String(payload.error), /请求体过大/)
+  })
+})
+
+test('index.js:拒绝响应带 no-store,不被任何中间层缓存', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx } = mockCtx(disposers)
+    ctx.connection = { admit() { return { rejection: 403 } } }
+    const api = apiOf(ctx, disposers)
+
+    const { headers } = await api.raw({ action: 'getState' })
+    assert.equal(headers['cache-control'], 'no-store')
   })
 })

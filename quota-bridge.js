@@ -15,10 +15,42 @@ import { hitValue, redactSecret } from './core.js'
 const CACHE_TTL_MS = 60_000
 /** 单次查询超时:额度端点都很小,再慢就是死了。 */
 const QUERY_TIMEOUT_MS = 10_000
+/** AbortSignal.timeout 的上界。超过 2^31-1 时 Node 不抛错,只把超时静默
+ * 截成 1 毫秒——那会让每一把好密钥都立刻 abort 并被标成异常,比抛错更难查。 */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1
 
 /** 探测结果负载的公共壳。 */
 function payloadOf(status, extra = {}) {
   return { status, fetchedAt: Date.now(), ...extra }
+}
+
+/**
+ * 解析一次查询的超时预算。
+ *
+ * 适配器可以声明 `queryTimeoutMs` 抬高自己的预算——中转型网关(magpie)
+ * 要扇出到多个上游,正常的 12 秒响应在 10 秒的死线里会被误判成探测失败,
+ * 进而可能把一把好密钥标记成异常。之前这里写死 QUERY_TIMEOUT_MS,
+ * 适配器的声明形同虚设。
+ *
+ * 声明值只在是"有限正整数"时才采信。其它形状都不能构成有效超时:
+ * 0 与负数让 AbortSignal.timeout 立刻超时,小数让 Node 抛 RangeError,
+ * 超过 2^31-1 被静默截成 1 毫秒,NaN/Infinity/字符串/Number 对象无法比较。
+ * 全部回落到默认值,不让一个脏常量污染整池密钥的判定。
+ *
+ * @param adapter 适配器(可能未声明 queryTimeoutMs)
+ * @param fallback 默认死线,毫秒;本身也必须是有限正整数
+ * @returns 实际使用的超时,毫秒
+ */
+export function queryTimeoutOf(adapter, fallback = QUERY_TIMEOUT_MS) {
+  // fallback 由调用方传入,同样需要校验:否则"回落"会把非法值原样传下去。
+  const safeFallback = Number.isInteger(fallback) && fallback > 0
+    ? Math.min(fallback, MAX_TIMEOUT_MS)
+    : QUERY_TIMEOUT_MS
+  const declared = adapter?.queryTimeoutMs
+  if (typeof declared !== 'number' || !Number.isInteger(declared) || declared <= 0) {
+    return safeFallback
+  }
+  return Math.min(declared, MAX_TIMEOUT_MS)
 }
 
 /**
@@ -62,7 +94,7 @@ export async function probeKey(ctx, record, key, profile, cache, inflight, force
         provider: record.provider,
         ...(resolved.baseUrl !== undefined ? { baseUrl: resolved.baseUrl } : {}),
         apiKey,
-        signal: AbortSignal.timeout(QUERY_TIMEOUT_MS),
+        signal: AbortSignal.timeout(queryTimeoutOf(adapter)),
         fetchFn: globalThis.fetch,
       })
       const payload = payloadOf('ok', {

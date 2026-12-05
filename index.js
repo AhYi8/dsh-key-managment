@@ -20,6 +20,7 @@ import { dirname, join } from 'node:path'
 import { createClient as createWebdavClient } from 'webdav'
 import z from '@deepseek-ai/schemastery'
 import { probeKey } from './quota-bridge.js'
+import { admissionOf } from './route-admission.js'
 import { resolveQuotaAdapter } from './quota/registry.js'
 import { withCatalogBaseUrl } from './quota/credentials.js'
 import {
@@ -1713,68 +1714,88 @@ export function apply(ctx, config) {
     return () => { clearInterval(timer) }
   }, 'dsh-key-managment: WebDAV 定时备份')
 
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: API_PATH,
-    handler: async (req, res) => {
-      const sendJson = (status, payload) => {
-        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify(payload))
-      }
-      if (req.method === 'OPTIONS') {
-        res.writeHead(204)
-        res.end()
-        return
-      }
-      if (req.method !== 'POST') {
-        sendJson(405, { ok: false, error: '仅支持 POST' })
-        return
-      }
-      // 请求体上限:状态视图与动作参数都很小,1 MiB 足够并防御滥用。
-      // 按 Buffer 收集再统一解码:逐块 += 会把跨块的多字节 UTF-8 打碎成 U+FFFD
-      // (中文别名/批量文本常见);close/error 都要 resolve,destroy 后才不会挂死。
-      const MAX_BODY_BYTES = 1024 * 1024
-      const chunks = []
-      let received = 0
-      let oversized = false
-      let finishBody
-      const bodyReady = new Promise(resolve => { finishBody = resolve })
-      req.on('data', (chunk) => {
-        received += chunk.length
-        if (received > MAX_BODY_BYTES) {
-          // 超限后不再累积也不再继续读:先把 413 回给客户端再断开。
-          // 先 destroy 再回响应的话,客户端只会看到连接重置,拿不到 413。
-          oversized = true
-          req.pause()
-          finishBody()
+  // 路由只在同时注入 webServer 与 connection 的 fiber 上挂载:这条 API 能
+  // 增删密钥、恢复备份、改配置,必须逐请求向宿主 connection 服务问准入。
+  // 两个服务不齐时不挂载,而不是挂一条无人校验的路由。
+  // 不缓存 connection 对象:每次请求重新求值才能跟上服务重载,并在
+  // fiber 失活时拿到 Cordis 的 inactive 异常(由 admissionOf 兜成 503)。
+  ctx.inject(['webServer', 'connection'], (webCtx) => {
+    const admission = admissionOf(() => webCtx.connection)
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: API_PATH,
+      handler: async (req, res) => {
+        const sendJson = (status, payload) => {
+          res.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            // 准入结论与密钥池状态都是即时事实,不允许任何中间层缓存。
+            'cache-control': 'no-store',
+          })
+          res.end(JSON.stringify(payload))
+        }
+        // 准入先于一切:包括 OPTIONS 预检。预检如果能无条件放行,浏览器里
+        // 任何一个无关网页都能用 text/plain 简单请求绕过预检直接打到
+        // dispatch,把 deleteKey 之类的动作执行掉(读不到结果,但已生效)。
+        const rejection = admission(req)
+        if (rejection !== undefined) {
+          sendJson(rejection, { ok: false, error: '请求未通过宿主准入校验' })
           return
         }
-        chunks.push(chunk)
-      })
-      req.on('end', finishBody)
-      req.on('error', finishBody)
-      req.on('close', finishBody)
-      await bodyReady
-      if (oversized) {
-        // 响应写完再断开连接:保证客户端能收到 413。
-        res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify({ ok: false, error: '请求体过大' }), () => { req.destroy() })
-        return
-      }
-      let body
-      try {
-        const raw = Buffer.concat(chunks).toString('utf8')
-        body = raw.length > 0 ? JSON.parse(raw) : {}
-      } catch {
-        sendJson(400, { ok: false, error: '请求体不是合法 JSON' })
-        return
-      }
-      // 变更动作串行;读动作走同一队列以保证视图一致性(负载极低,无性能顾虑)。
-      const result = await (mutationTail = mutationTail
-        .then(() => dispatch(body))
-        .then(payload => ({ status: 200, payload }))
-        .catch(error => ({ status: 400, payload: { ok: false, error: error?.message ?? String(error) } })))
-      sendJson(result.status, result.payload)
-    },
-  }), 'dsh-key-managment: API 路由')
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204)
+          res.end()
+          return
+        }
+        if (req.method !== 'POST') {
+          sendJson(405, { ok: false, error: '仅支持 POST' })
+          return
+        }
+        // 请求体上限:状态视图与动作参数都很小,1 MiB 足够并防御滥用。
+        // 按 Buffer 收集再统一解码:逐块 += 会把跨块的多字节 UTF-8 打碎成 U+FFFD
+        // (中文别名/批量文本常见);close/error 都要 resolve,destroy 后才不会挂死。
+        const MAX_BODY_BYTES = 1024 * 1024
+        const chunks = []
+        let received = 0
+        let oversized = false
+        let finishBody
+        const bodyReady = new Promise(resolve => { finishBody = resolve })
+        req.on('data', (chunk) => {
+          received += chunk.length
+          if (received > MAX_BODY_BYTES) {
+            // 超限后不再累积也不再继续读:先把 413 回给客户端再断开。
+            // 先 destroy 再回响应的话,客户端只会看到连接重置,拿不到 413。
+            oversized = true
+            req.pause()
+            finishBody()
+            return
+          }
+          chunks.push(chunk)
+        })
+        req.on('end', finishBody)
+        req.on('error', finishBody)
+        req.on('close', finishBody)
+        await bodyReady
+        if (oversized) {
+          // 响应写完再断开连接:保证客户端能收到 413。
+          res.writeHead(413, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ ok: false, error: '请求体过大' }), () => { req.destroy() })
+          return
+        }
+        let body
+        try {
+          const raw = Buffer.concat(chunks).toString('utf8')
+          body = raw.length > 0 ? JSON.parse(raw) : {}
+        } catch {
+          sendJson(400, { ok: false, error: '请求体不是合法 JSON' })
+          return
+        }
+        // 变更动作串行;读动作走同一队列以保证视图一致性(负载极低,无性能顾虑)。
+        const result = await (mutationTail = mutationTail
+          .then(() => dispatch(body))
+          .then(payload => ({ status: 200, payload }))
+          .catch(error => ({ status: 400, payload: { ok: false, error: error?.message ?? String(error) } })))
+        sendJson(result.status, result.payload)
+      },
+    }), 'dsh-key-managment: API 路由')
+  })
 }

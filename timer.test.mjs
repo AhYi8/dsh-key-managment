@@ -38,7 +38,18 @@ test('index.js:卸载后后台探测定时器被取消,不再吊住进程', asyn
         disposers.push(dispose)
         return dispose
       },
-      inject(names, callback) { return callback({ settings: ctx.settings, configEditor: undefined }) },
+      /**
+       * 复刻 Cordis 的真实注入语义:请求的每个服务都在时才回调,
+       * 否则返回空清理函数。本用例只关心后台探测定时器,不需要
+       * webServer/connection,所以路由那一支不会挂载——正是宿主
+       * 缺少这些服务时的真实表现。
+       */
+      inject(names, callback) {
+        const scope = { settings: ctx.settings, configEditor: undefined }
+        const missing = names.filter(name => scope[name] === undefined)
+        if (missing.length > 0) return () => {}
+        return callback(scope)
+      },
       on() { return () => { } },
       warn() { },
     }

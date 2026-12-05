@@ -8,6 +8,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { healthFromQuota } from './core.js'
+import { probeKey, queryTimeoutOf } from './quota-bridge.js'
 import { deepseekBalanceAdapter } from './quota/adapters/deepseek-balance.js'
 import { minimaxAdapter } from './quota/adapters/minimax.js'
 import { zhipuAdapter } from './quota/adapters/zhipu.js'
@@ -429,4 +430,102 @@ test('magpie 适配器:余额窗口也携带 pool', async () => {
   assert.equal(result.windows[0].tier, 'balance')
   assert.equal(result.windows[0].remainingValue, 356.81)
   assert.equal(result.windows[0].pool, 'zcode::ZCode')
+})
+
+// ---------------------------------------------------------------------------
+// 查询超时预算
+//
+// 适配器可以声明 queryTimeoutMs 抬高自己的死线——中转型网关要扇出到多个
+// 上游,12 秒的正常响应在 10 秒死线里会被误判成探测失败,进而可能把一把
+// 好密钥标成异常。这里保证声明被尊重,脏值不会把超时变成"立刻超时"。
+// ---------------------------------------------------------------------------
+
+test('queryTimeoutOf:适配器声明的超时被采信', () => {
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: 15_000 }), 15_000)
+})
+
+test('queryTimeoutOf:未声明时用默认值', () => {
+  assert.equal(queryTimeoutOf({}), 10_000)
+  assert.equal(queryTimeoutOf(undefined), 10_000)
+})
+
+test('queryTimeoutOf:脏值一律回落默认值', () => {
+  // 这些值都不能构成有效超时:0 与负数让 AbortSignal.timeout 立刻超时,
+  // NaN/Infinity 无法比较,字符串与 Symbol 连 typeof 都过不了。
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: 0 }), 10_000)
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: -1 }), 10_000)
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: Number.NaN }), 10_000)
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: Number.POSITIVE_INFINITY }), 10_000)
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: '15000' }), 10_000)
+})
+
+test('queryTimeoutOf:小数与装箱数字同样回落', () => {
+  // 小数会让 Node 抛 ERR_OUT_OF_RANGE;Number 对象与 Symbol 比不过 typeof。
+  // 这些值若漏过去,探测会在 try 里被兜成 parse 错误,整池密钥被误判。
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: 1.5 }), 10_000)
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: new Number(15_000) }), 10_000)
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: Symbol('x') }), 10_000)
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: 15_000n }), 10_000)
+})
+
+test('queryTimeoutOf:超过 2^31-1 的值被夹到上界', () => {
+  // 关键回归:Node 对超时上界不抛错,只静默截成 1 毫秒并 warn。
+  // 若把这种值直接传给 AbortSignal.timeout,每把好密钥都会立刻 abort。
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: 2 ** 31 }), 2 ** 31 - 1)
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: 1e12 }), 2 ** 31 - 1)
+})
+
+test('queryTimeoutOf:回落值本身非法时仍用内置默认', () => {
+  // fallback 是调用方可传的入参,同样要挡:否则"回落"会把非法值原样传下去。
+  assert.equal(queryTimeoutOf({}, -1), 10_000)
+  assert.equal(queryTimeoutOf({}, 0), 10_000)
+  assert.equal(queryTimeoutOf({}, 2.5), 10_000)
+  assert.equal(queryTimeoutOf({}, '5000'), 10_000)
+  assert.equal(queryTimeoutOf({}, new Number(5_000)), 10_000)
+})
+
+test('queryTimeoutOf:可以显式指定回落值', () => {
+  assert.equal(queryTimeoutOf({}, 5_000), 5_000)
+  assert.equal(queryTimeoutOf({ queryTimeoutMs: 2_000 }, 5_000), 2_000)
+})
+
+test('queryTimeoutOf:magpie 适配器确实声明了更长的预算', () => {
+  // 这条是回归护栏:适配器若丢掉该字段,上面的纯函数测试仍会通过,
+  // 但真实链路会退回 10 秒——所以直接对适配器对象断言。
+  // 只断言"等于自己声明的值"而不写死 15000:适配器合法调整预算时,
+  // 这条不会误红,而"必须高于默认值"这层语义仍然守住。
+  assert.equal(queryTimeoutOf(magpieAdapter), magpieAdapter.queryTimeoutMs)
+  assert.ok(
+    magpieAdapter.queryTimeoutMs > 10_000,
+    '中转网关要扇出到多个上游,预算必须高于默认 10 秒,否则声明无意义',
+  )
+})
+
+test('probeKey 把适配器声明的预算真正交给 AbortSignal.timeout', async () => {
+  // 上面八条都是纯函数/属性测试,证明不了桥接层真的用了这个值。
+  // 若 quota-bridge.js 退回写死 QUERY_TIMEOUT_MS(正是本次修的 bug),
+  // 八条加护栏全部照样通过——所以直接在真实链路里抓到实际超时值。
+  const realTimeout = AbortSignal.timeout
+  const realFetch = globalThis.fetch
+  let seen
+  AbortSignal.timeout = (ms) => { seen = ms; return realTimeout.call(AbortSignal, ms) }
+  const { fetchFn } = stubFetch({ data: [magpieCard()] })
+  globalThis.fetch = fetchFn
+  try {
+    const ctx = { credentials: { async resolve() { return { value: 'sk-test' } } } }
+    const payload = await probeKey(
+      ctx,
+      { provider: 'magpie' },
+      { id: 'k1', ref: 'R' },
+      { baseURL: 'http://127.0.0.1:3425/v1' },
+      new Map(),
+      new Map(),
+      true,
+    )
+    assert.equal(payload.status, 'ok')
+    assert.equal(seen, magpieAdapter.queryTimeoutMs, '真实链路必须用适配器声明的预算')
+  } finally {
+    AbortSignal.timeout = realTimeout
+    globalThis.fetch = realFetch
+  }
 })
