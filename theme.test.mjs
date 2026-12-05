@@ -190,9 +190,10 @@ test('theme:无效密钥默认不进入渲染列表,并提供展开入口', asyn
   assert.match(source, /t\('hideInvalidKeys', \{ count: invalidKeys\.length \}\)/)
   // 分页总数必须按过滤后的清单算,否则触底判据会以为还有更多页。
   assert.match(source, /const total = listedKeys\.length/)
-  // 弹层翻转判定的分母也必须是过滤后的清单:keyIndex 是 listedKeys 的下标,
-  // 拿全量 current.keys.length 做分母会让判定整体偏移(前几行就向上翻)。
-  assert.match(source, /const flip = keyIndex >= Math\.ceil\(listedKeys\.length \/ 2\)/)
+  // 弹层方向不再用"行序号是否过半"近似:弹层已 portal 到 body,与行序号无关,
+  // 滚动后同一行可能出现在视口任意位置,只有实测上下剩余空间才准确。
+  // 这条钉住旧实现不得回退,具体定位断言见 popover.test.mjs。
+  assert.doesNotMatch(source, /const flip = keyIndex >= Math\.ceil\(listedKeys\.length \/ 2\)/)
   // 清单派生必须早于使用(useEffect 里用了 listedKeys):声明晚于使用会踩 TDZ。
   const derivedAt = source.indexOf('const listedKeys =')
   const effectUsesListed = source.indexOf('const total = listedKeys.length')

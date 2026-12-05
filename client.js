@@ -19,6 +19,10 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const { useState, useEffect, useLayoutEffect, useCallback, useRef, useContext } = React
+    // portal 让弹层渲染到 body 下:密钥列表(maxHeight + overflowY:auto)与整个面板
+    // (overflowY:auto)都会裁剪自己的绝对定位后代,zIndex 再高也顶不出去。
+    // 宿主 staticModules 已注册 react-dom,官方插件同样在 factory 内直接 require。
+    const { createPortal } = require('react-dom')
 
     /** 窄屏判定断点:手机 Web 视图统一用它,matchMedia 与语义共用一份。 */
     const NARROW_MEDIA_QUERY = '(max-width: 480px)'
@@ -229,6 +233,9 @@ window.__ModuleLoader__.load({
       const narrow = useContext(NarrowContext)
       const buttonSize = narrow ? 32 : 26
       return h('button', {
+        // buttonRef:弹层锚点。portal 后的弹层要靠锚点实测坐标定位,
+        // 调用方需要拿到这个按钮的真实 DOM 节点。
+        ref: props.buttonRef,
         onClick: props.onClick,
         disabled: props.disabled,
         title: props.title,
@@ -313,12 +320,43 @@ window.__ModuleLoader__.load({
       return narrow
     }
 
-    /** 点击容器外部时触发 onClose(供弹层用)。 */
-    function useOutside(open, ref, onClose) {
+    /**
+     * portal 弹层的标记属性。
+     *
+     * 弹层挂到 body 后已经脱离所有容器的 DOM 子树,任何"点在容器外就关闭"的
+     * 逻辑(面板本身、供应商下拉)都会把"点弹层内部"误判成外部点击,进而把
+     * 整个面板/下拉关掉。用属性做一次统一豁免,比给每个调用点透传弹层的 ref
+     * 更可靠:调用点拿不到 Popover 内部的 ref。
+     */
+    const POPOVER_ATTR = 'data-dkm-popover'
+
+    /** 事件目标是否落在任一 portal 弹层内。 */
+    function isInsidePopover(target) {
+      if (target === null || target === undefined) return false
+      if (typeof target.closest !== 'function') return false
+      return target.closest(`[${POPOVER_ATTR}]`) !== null
+    }
+
+    /**
+     * 点击容器外部时触发 onClose(供弹层用)。
+     *
+     * refs 接受单个 ref 或 ref 数组:弹层走 portal 后已不在锚点的 DOM 子树里,
+     * 只认弹层自身会把"点锚点按钮"误判成外部点击,出现"先关后开"的抖动。
+     * 因此调用方把锚点 ref 一并传进来,命中任一个都算内部。
+     */
+    function useOutside(open, refs, onClose) {
+      // 数组在每次渲染都是新引用:直接进依赖会重绑 document 监听。
+      // 用 ref 存最新值,effect 依赖仍只留 open。
+      const latestRefs = useRef(refs)
+      latestRefs.current = refs
       useEffect(() => {
         if (!open) return undefined
         const close = (event) => {
-          if (ref.current && !ref.current.contains(event.target)) onClose()
+          // portal 弹层永远算内部:它可能是当前容器的延伸,不属于"外部"。
+          if (isInsidePopover(event.target)) return
+          const list = Array.isArray(latestRefs.current) ? latestRefs.current : [latestRefs.current]
+          const inside = list.some(item => item?.current?.contains(event.target) === true)
+          if (!inside) onClose()
         }
         const onKey = (event) => { if (event.key === 'Escape') onClose() }
         document.addEventListener('mousedown', close)
@@ -332,24 +370,178 @@ window.__ModuleLoader__.load({
       // 否则每次父渲染都重绑 document 监听;传依赖渲染期变量的 onClose 会静默失效。
     }
 
+    /** 弹层与视口边缘的最小留白(px):保证描边与阴影不被切掉。 */
+    const POPOVER_VIEWPORT_GAP = 8
+
+    /** 弹层与锚点之间的间隙(px):视觉上归属锚点,又不压住锚点本身。 */
+    const POPOVER_ANCHOR_GAP = 6
+
+    /** 向下/向上弹出所需的最小可用高度(px):低于它就换另一侧。 */
+    const POPOVER_MIN_SPACE = 120
+
+    /** 弹层高度上限(px):空间充裕时也不让它长成整屏。 */
+    const POPOVER_MAX_HEIGHT = 320
+
     /**
-     * tooltip 式弹层的公共外壳:绝对定位、小尺寸、暗边框,跟随锚点容器。
-     * 放在 position:relative 的父容器内,默认 right:0 顶到锚点右缘、向左展开
-     * (锚点多在行右侧,左展不会撑破面板)。窄屏只钳宽,不改变对齐方向——
-     * 强制左对齐会让行尾弹层向右溢出,把面板顶出横向滚动(真机回归)。
+     * 量锚点相对视口的位置,供 fixed 定位的弹层使用。
+     *
+     * 三种返回值必须区分开,否则会误关弹层:
+     *   - undefined:还没量过(首次渲染)。此时不能当作"锚点消失"去关闭,
+     *     否则弹层一挂载就被自己关掉;
+     *   - null:量过但锚点已不可用(不在文档里、被 display:none、滚出视口),
+     *     典型场景是行被分页/折叠移除或用户滚动列表,继续按旧坐标画会留下
+     *     飘在页面上的残影,调用方应当自愈关闭;
+     *   - 矩形:正常定位依据。
+     *
+     * 监听 window 的 scroll(capture)而不是某个滚动容器:密钥列表、面板、
+     * 页面都可能滚动,捕获阶段能一次覆盖全部来源。
+     */
+    function useAnchorRect(anchorRef) {
+      const [rect, setRect] = useState(undefined)
+      // 测量逻辑存进 ref,让"每次提交都重测"与"监听只绑一次"两个需求互不干扰。
+      const measureRef = useRef(null)
+      useLayoutEffect(() => {
+        // 首次拿不到锚点不能立刻判"锚点消失":同一次 commit 里锚点 ref 与
+        // 弹层的赋值顺序取决于树中位置(确认弹层可能排在触发按钮之前),
+        // 这里先补测一帧,仍然拿不到才算锚点真的没了。
+        let retried = false
+        let frame = 0
+        // 亚像素抖动对定位无意义:任意容器滚动都会触发 measure,按 0.5px
+        // 取整后比较,相等就不提交,避免整个弹层子树跟着滚动全量重渲染。
+        const commit = (next) => {
+          setRect(prev => prev !== null && prev !== undefined
+            && Math.abs(prev.top - next.top) < 0.5 && Math.abs(prev.bottom - next.bottom) < 0.5
+            && Math.abs(prev.left - next.left) < 0.5 && Math.abs(prev.right - next.right) < 0.5
+            ? prev : next)
+        }
+        const measure = () => {
+          const element = anchorRef?.current
+          if (element === null || element === undefined || !element.isConnected) {
+            if (!retried) {
+              retried = true
+              frame = requestAnimationFrame(measure)
+              return
+            }
+            commit(null)
+            return
+          }
+          const box = element.getBoundingClientRect()
+          // 0 尺寸说明元素被隐藏(display:none)或还没布局,不能当作有效锚点。
+          if (box.width === 0 && box.height === 0) {
+            commit(null)
+            return
+          }
+          // 锚点整体滚出视口:继续按旧坐标画只会留下贴在视口边缘的浮层,
+          // 直接当作"锚点不可用"自愈关闭,与行被移除时的处理一致。
+          if (box.bottom <= 0 || box.top >= window.innerHeight) {
+            commit(null)
+            return
+          }
+          commit({ top: box.top, bottom: box.bottom, left: box.left, right: box.right })
+        }
+        measureRef.current = measure
+        measure()
+        window.addEventListener('scroll', measure, true)
+        window.addEventListener('resize', measure)
+        return () => {
+          if (frame !== 0) cancelAnimationFrame(frame)
+          measureRef.current = null
+          window.removeEventListener('scroll', measure, true)
+          window.removeEventListener('resize', measure)
+        }
+      }, [anchorRef])
+      // 锚点因任何原因位移(错误条插入、翻页追加行、列表高度变化)都要跟上:
+      // scroll/resize 覆盖不了纯 React 重排,所以每次提交后再重测一次。
+      useLayoutEffect(() => { measureRef.current?.() })
+      return rect
+    }
+
+    /**
+     * 按锚点矩形与视口算弹层坐标。
+     *
+     * 方向不再用"行序号是否过半"近似:弹层挂到 body 后与行序号无关,滚动后
+     * 同一个行可能出现在视口任意位置,只有实测上下剩余空间才准确。优先向下
+     * (与按钮的阅读方向一致),下方不够且上方更宽裕时向上。
+     *
+     * 不用 MIN_SPACE 抬高可用空间:portal 后没有任何容器替弹层裁切,
+     * 抬高只会让弹层顶出视口,溢出的部分既看不见也滚不到。
+     * 统一用 top/left 表达并夹回视口:锚点滚出容器时坐标可能为负,
+     * bottom 定位 + maxHeight 组合会把弹层顶到视口外且无法滚动到达。
+     */
+    function popoverPlacement(rect, minWidth) {
+      // undefined = 还没量到(首帧),null = 锚点已失效。两者都不能拿来算坐标。
+      if (rect === null || rect === undefined) return null
+      const viewportWidth = window.innerWidth
+      const viewportHeight = window.innerHeight
+      // 横向先钳:min-width 在 CSS 里优先于 max-width,两者必须一起收,
+      // 否则极窄视口下只加 maxWidth 会被 min-width 顶回去继续溢出。
+      const maxWidth = Math.max(1, viewportWidth - POPOVER_VIEWPORT_GAP * 2)
+      const min = Math.min(Math.max(minWidth, 1), maxWidth)
+      const spaceBelow = viewportHeight - rect.bottom - POPOVER_ANCHOR_GAP - POPOVER_VIEWPORT_GAP
+      const spaceAbove = rect.top - POPOVER_ANCHOR_GAP - POPOVER_VIEWPORT_GAP
+      // upward:下方放不下且上方更宽裕时向上弹;两侧都不足则选空间大的一侧。
+      const upward = spaceBelow < POPOVER_MIN_SPACE && spaceAbove > spaceBelow
+      const space = Math.max(upward ? spaceAbove : spaceBelow, 1)
+      const maxHeight = Math.min(POPOVER_MAX_HEIGHT, space)
+      const rawTop = upward
+        ? rect.top - POPOVER_ANCHOR_GAP - maxHeight
+        : rect.bottom + POPOVER_ANCHOR_GAP
+      // 水平:默认贴锚点右缘向左展开(锚点多在行尾),左缘越界时改为贴左留白。
+      const right = Math.max(POPOVER_VIEWPORT_GAP, viewportWidth - rect.right)
+      const leftAligned = viewportWidth - right - min < POPOVER_VIEWPORT_GAP
+      const rawLeft = leftAligned
+        ? Math.min(rect.left, viewportWidth - min - POPOVER_VIEWPORT_GAP)
+        : viewportWidth - right - min
+      return {
+        position: 'fixed',
+        top: Math.max(POPOVER_VIEWPORT_GAP, Math.min(rawTop, viewportHeight - maxHeight - POPOVER_VIEWPORT_GAP)),
+        left: Math.max(POPOVER_VIEWPORT_GAP, Math.min(rawLeft, viewportWidth - min - POPOVER_VIEWPORT_GAP)),
+        maxWidth,
+        minWidth: min,
+        maxHeight,
+        overflowY: 'auto',
+      }
+    }
+
+    /**
+     * tooltip 式弹层的公共外壳:portal 到 body、fixed 定位、小尺寸、暗边框。
+     *
+     * 为什么必须 portal:密钥列表容器有 maxHeight:320 + overflowY:auto,外层
+     * 面板也有 overflowY:auto。overflow 容器必然裁剪其绝对定位后代,zIndex
+     * 再高也突破不了——这正是余额明细弹层被切掉半截的原因。挂到 body 下才能
+     * 真正"不被任何容器遮挡"。
+     *
+     * 为什么不能只把 absolute 换成 fixed 而不 portal:窄屏面板带
+     * transform: translateY(-50%),transform 祖先会让 fixed 退化成相对该祖先
+     * 定位,弹层仍然跑不出面板。
      */
     function Popover(props) {
       const ref = useRef(null)
-      useOutside(true, ref, props.onClose)
+      // 锚点与弹层自身都算"内部":弹层已在 body 下,只认弹层会把点锚点按钮
+      // 误判成外部点击,出现"先关后开"的抖动。
+      useOutside(true, [ref, props.anchorRef], props.onClose)
+      const rect = useAnchorRect(props.anchorRef)
+      const minWidth = props.minWidth ?? 200
+      // 窄屏垂直居中(centered):手机视口小,跟随锚点容易贴边,改为视口居中。
+      const centered = props.narrow && props.centered
+      // 锚点消失(行被分页/折叠移除、滚出视口)时自愈关闭,不留下悬空浮层;
+      // 窄屏 centered 分支不依赖锚点坐标,锚点量不到也照常显示,
+      // 只有跟随锚点定位的分支才需要自愈。
+      useEffect(() => {
+        if (rect === null && !centered) props.onClose()
+      }, [rect]) // eslint-disable-line react-hooks/exhaustive-deps
+      // 非浏览器环境(纯 Node 单测)没有 document,直接不渲染,不抛错。
+      // 必须在调用 popoverPlacement 之前判:它会读 window.innerWidth。
+      if (typeof document === 'undefined') return null
+      const placement = centered ? null : popoverPlacement(rect, minWidth)
+      if (!centered && placement === null) return null
       // 窄屏宽度:min() 混用单位合法,钳住视口但不超过原 minWidth。
       const narrowWidth = props.narrow
-        ? { width: `min(${props.minWidth ?? 200}px, calc(100vw - 32px))`, minWidth: 0 }
+        ? { width: `min(${minWidth}px, calc(100vw - 32px))`, minWidth: 0 }
         : null
-      // 窄屏垂直居中(centered):锚点在行尾,原地弹出容易贴边/被裁,
-      // 改为 fixed 相对视口居中;桌面端一律保持原地弹出,不走该分支。
-      const centered = props.narrow && props.centered
-      return h('div', {
+      const node = h('div', {
         ref,
+        [POPOVER_ATTR]: '',
         onClick: event => event.stopPropagation(),
         style: {
           ...(centered
@@ -366,19 +558,17 @@ window.__ModuleLoader__.load({
               width: 'fit-content',
               maxWidth: 'calc(100vw - 32px)',
             }
-            : {
-              position: 'absolute',
-              // flip=true 向上弹出:滚动面板底部的行,向下弹会被裁掉且滚不到(审查 P2-6)。
-              ...(props.flip
-                ? { bottom: 'calc(100% + 6px)' }
-                : { top: 'calc(100% + 6px)' }),
-              right: props.alignLeft ? undefined : 0,
-              left: props.alignLeft ? 0 : undefined,
-              ...narrowWidth,
-            }),
-          zIndex: 80,
-          minWidth: props.narrow ? undefined : (props.minWidth ?? 200),
+            : placement),
+          // 宿主浮层档位(实测产物):菜单 70、hovercard 100、平台遮罩 1000/1001、
+          // toast 与子菜单 1100/1101、inspector 1200+。取 900:压过面板(60)、
+          // 下拉(70)与所有容器层叠上下文,又低于宿主模态遮罩,不越权盖住对话框。
+          zIndex: 900,
+          minWidth: props.narrow ? undefined : (placement?.minWidth ?? minWidth),
           ...narrowWidth,
+          // maxHeight/minWidth 按边框盒算:宿主没有全局 box-sizing 重置,
+          // 默认 content-box 会让每次钳制都少算 padding+border 的 22px,
+          // 弹层实际占位超出 maxHeight,底部越出视口。
+          boxSizing: 'border-box',
           padding: 10,
           borderRadius: 10,
           border: HAIRLINE_L2,
@@ -389,8 +579,13 @@ window.__ModuleLoader__.load({
           display: 'flex',
           flexDirection: 'column',
           gap: 6,
+          // 弹层挂在 body 下,没有任何容器再替它裁切宽度;错误信息是外部字符串
+          // (适配器报错原文最长可到 300 字符),anywhere 才参与 min-content
+          // 计算,保证无空格长串也会换行,而不是把弹层横向撑出视口。
+          overflowWrap: 'anywhere',
         },
       }, props.children)
+      return createPortal(node, document.body)
     }
 
     /** 从探测负载读已用百分比(0-100);兼容 usedPercent 与 remainingPercent。 */
@@ -522,7 +717,8 @@ window.__ModuleLoader__.load({
       const wrapRef = useRef(null)
       // 窄屏取值必须在顶层:不能放在条件表达式里,否则违反 Hooks 规则。
       const narrow = useContext(NarrowContext)
-      useOutside(open, wrapRef, () => setOpen(false))
+      // 关闭逻辑交给 Popover:弹层已 portal 到 body,不再在 wrapRef 子树内,
+      // 这里再挂一份 outside 监听会把"点弹层内部"误判成外部点击而立刻关闭。
       const payload = props.payload
       const balance = balanceWindowOf(payload)
       const balanceEmpty = isBalanceEmpty(balance)
@@ -609,8 +805,8 @@ window.__ModuleLoader__.load({
                 : null,
         )),
         // tooltip 式明细弹层:列各窗口用量 + 立即刷新(纯图标)。
-        // narrow 从上下文取:手机布局下宽度钳在视口内、左对齐。
-        open ? h(Popover, { minWidth: 230, flip: props.flip, narrow, centered: true, onClose: () => setOpen(false) },
+        // anchorRef 交给 Popover:弹层 portal 到 body 后要靠锚点实测坐标定位。
+        open ? h(Popover, { minWidth: 230, anchorRef: wrapRef, narrow, centered: true, onClose: () => setOpen(false) },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
             h('strong', null,
               props.alias,
@@ -682,7 +878,10 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /** tooltip 式二次确认弹层:确认/取消都是纯图标。flip 决定向上/向下弹出。 */
+    /**
+     * tooltip 式二次确认弹层:确认/取消都是纯图标。
+     * anchorRef 必传:弹层 portal 到 body,靠锚点实测坐标决定弹出位置与方向。
+     */
     function ConfirmPopover(props) {
       // 总是渲染在 NarrowContext.Provider 子树内,自读窄屏状态,免调用方逐层透传。
       const narrow = useContext(NarrowContext)
@@ -691,7 +890,7 @@ window.__ModuleLoader__.load({
       const translate = props.t ?? fallbackText
       // danger:危险操作(如恢复会覆盖整个密钥池)的确认按钮用红色区分,
       // 避免与"纳入池"等良性确认在视觉上无法区分。
-      return h(Popover, { minWidth: 190, alignLeft: props.alignLeft, flip: props.flip, narrow, onClose: props.onCancel },
+      return h(Popover, { minWidth: 190, anchorRef: props.anchorRef, narrow, onClose: props.onCancel },
         h('div', null, props.message),
         h('div', { style: { display: 'flex', gap: 6, justifyContent: 'flex-end' } },
           h(IconButton, {
@@ -737,6 +936,8 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = useState(false)
       const [confirming, setConfirming] = useState(null)
       const wrapRef = useRef(null)
+      /** provider → 取消纳管按钮的 ref:确认弹层的定位锚点,按供应商名缓存保证身份稳定。 */
+      const unlinkAnchorRefs = useRef({})
       useOutside(open, wrapRef, () => { setOpen(false); setConfirming(null) })
       const current = props.providers.find(entry => entry.provider === props.value)
       return h('div', { ref: wrapRef, style: { position: 'relative' } },
@@ -774,7 +975,11 @@ window.__ModuleLoader__.load({
               : null),
           },
         },
-        props.providers.map(entry => h('div', {
+        props.providers.map(entry => {
+          // 先取局部变量再用:两处引用必须指向同一个 ref 对象,
+          // 分开写 ??= 会把"同一键"变成隐式约定,改键表达式就静默错位。
+          const unlinkAnchor = unlinkAnchorRefs.current[entry.provider] ??= React.createRef()
+          return h('div', {
           key: entry.provider,
           style: {
             display: 'flex',
@@ -810,24 +1015,26 @@ window.__ModuleLoader__.load({
           title: props.t('removeProvider'),
           danger: true,
           disabled: props.busy,
-          // 阻止 mousedown 冒泡:确认弹层的 outside-close 否则会先关闭、click 又重开,抖动关不掉。
+          buttonRef: unlinkAnchor,
+          // 保留 mousedown 冒泡阻断:Popover 已把锚点算作内部,不再需要它防抖,
+          // 但它是触发按钮的既有契约,删除属于无关重构。
           onMouseDown: event => event.stopPropagation(),
           onClick: () => setConfirming(confirming === entry.provider ? null : entry.provider),
         }),
-        // 确认弹层锚定在整块列表左上,贴近所点的行。
+        // 确认弹层以取消纳管按钮为锚点:portal 后不再依赖行内相对定位。
         confirming === entry.provider
           ? h(ConfirmPopover, {
-            alignLeft: true,
             message: props.t('confirmRemove'),
             confirmLabel: props.t('removeProvider'),
             busy: props.busy,
+            anchorRef: unlinkAnchor,
             onConfirm: () => props.onRemove(entry.provider),
             onCancel: () => setConfirming(null),
           })
-          : null))) : null,
+          : null)
+        })) : null,
       )
     }
-
     /** 同源 API 路径与统一调用;返回数据或抛出错误消息。 */
     const apiPath = '/dsh-key-managment/api'
     async function api(action, params = {}) {
@@ -940,6 +1147,15 @@ window.__ModuleLoader__.load({
       const [showInvalidKeys, setShowInvalidKeys] = useState(false)
       /** 密钥列表滚动容器:切换供应商时把滚动位置复位到顶部。 */
       const keyListRef = useRef(null)
+      /**
+       * keyId → 删除按钮的 ref。弹层 portal 到 body 后要靠锚点实测坐标定位,
+       * 而密钥行是动态列表,每行都需要独立的 ref 对象;用 Map 缓存可保证
+       * 重渲染时 ref 身份稳定(否则每次渲染新建 ref 会触发 measure 抖动)。
+       * 键集合只增不减:密钥删除后条目会滞留到面板卸载为止,单个条目只有
+       * 一个 { current: null },量级可忽略;不做按 listedKeys 同步清理,
+       * 避免为此加 effect。
+       */
+      const deleteAnchorRefs = useRef({})
       const mounted = useRef(true)
       // 卸载守卫:挂载时复位为 true,卸载时置 false。
       // 只在 cleanup 里置 false 是不够的——React 18 StrictMode 会"挂载→卸载→再挂载",
@@ -1144,7 +1360,7 @@ window.__ModuleLoader__.load({
         setVisibleKeyCount(count => (count >= total ? count : Math.min(count + KEY_PAGE_SIZE, total)))
       }
       const keyRows = current
-        ? visibleKeys.map((key, keyIndex) => {
+        ? visibleKeys.map((key) => {
           const rowStyle = {
             position: 'relative',
             display: 'flex',
@@ -1213,17 +1429,11 @@ window.__ModuleLoader__.load({
           const healthChip = key.limited || key.health === 'invalid' || key.health === 'unknown'
             ? h(Chip, { label: healthInfo.label, color: healthInfo.color })
             : null
-            // 列表后半段的行,弹层向上翻,避免被滚动面板底部裁掉。
-            // 分母必须用**已渲染清单**的长度:无效密钥被隐藏后,keyIndex 是
-            // listedKeys 的下标,拿全量 current.keys.length 做分母会让判定整体
-            // 偏移,前几行的弹层也会向上翻。
-            const flip = keyIndex >= Math.ceil(listedKeys.length / 2)
           const ring = h(QuotaRing, {
             payload: quotas[key.id],
             alias: key.alias,
             refreshing: refreshingKey === key.id,
             t,
-            flip,
             disabled: quotas[key.id]?.status === 'unsupported',
             onRefresh: () => refreshQuota(key.id),
           })
@@ -1239,12 +1449,14 @@ window.__ModuleLoader__.load({
             title: t('rename'),
             onClick: () => { setRenaming(key.id); setRenameValue(key.alias) },
           })
+          // 删除确认弹层的锚点:portal 后要靠它实测坐标,不能用行内相对定位。
+          const deleteAnchor = deleteAnchorRefs.current[key.id] ??= React.createRef()
           const deleteConfirm = confirmDelete === key.id
             ? h(ConfirmPopover, {
               message: t('confirmDelete'),
               confirmLabel: t('delete'),
               busy,
-              flip,
+              anchorRef: deleteAnchor,
               onConfirm: () => { setConfirmDelete(null); act('deleteKey', { keyId: key.id }) },
               onCancel: () => setConfirmDelete(null),
             })
@@ -1254,7 +1466,9 @@ window.__ModuleLoader__.load({
             title: t('delete'),
             danger: true,
             disabled: busy,
-            // 同 unlink:mousedown 停止冒泡,避免确认弹层"先关后开"抖动。
+            buttonRef: deleteAnchor,
+            // 保留 mousedown 冒泡阻断:Popover 已把锚点算作内部,不再需要它防抖,
+            // 但它是触发按钮的既有契约,删除属于无关重构。
             onMouseDown: event => event.stopPropagation(),
             onClick: () => setConfirmDelete(confirmDelete === key.id ? null : key.id),
           })
@@ -1706,7 +1920,12 @@ window.__ModuleLoader__.load({
     function PoolButton() {
       const [open, setOpen] = useState(false)
       const containerRef = useRef(null)
-      useOutside(open, containerRef, () => setOpen(false))
+      useOutside(open, containerRef, () => {
+        // 上有 portal 弹层时把 Esc 让给它:一次只关一层,
+        // 否则关掉一个余额明细会把整个面板连页签/滚动位置一起带走。
+        if (document.querySelector(`[${POPOVER_ATTR}]`) !== null) return
+        setOpen(false)
+      })
       return h('div', { ref: containerRef, style: { position: 'relative', display: 'inline-flex' } },
         h('button', {
           onClick: () => setOpen(value => !value),
@@ -2026,6 +2245,8 @@ window.__ModuleLoader__.load({
       const [restored, setRestored] = useState(false)
       /** 待确认恢复的备份文件名;null 表示无待确认项。 */
       const [confirmRestore, setConfirmRestore] = useState(null)
+      /** 备份文件名 → 恢复按钮的 ref:确认弹层 portal 后的定位锚点。 */
+      const restoreAnchorRefs = useRef({})
       /** 服务端已确认的配置值:失焦时值没变就不发请求,避免路过焦点
        *  也把密码/加密密钥原样上报一次。 */
       const confirmed = useRef(null)
@@ -2282,7 +2503,11 @@ window.__ModuleLoader__.load({
               ? h('div', { style: { opacity: 0.7 } }, t('loading'))
               : backups.length === 0
                 ? h('div', { style: { opacity: 0.6 } }, t('backupListEmpty'))
-                : backups.map(entry => h('div', {
+                : backups.map(entry => {
+                  // 先取局部变量再用:两处引用必须指向同一个 ref 对象,
+                  // 分开写 ??= 会把"同一键"变成隐式约定,改键表达式就静默错位。
+                  const restoreAnchor = restoreAnchorRefs.current[entry.name] ??= React.createRef()
+                  return h('div', {
                   key: entry.name,
                   style: {
                     position: 'relative',
@@ -2303,6 +2528,7 @@ window.__ModuleLoader__.load({
                     confirmLabel: t('backupRestoreBtn'),
                     danger: true,
                     busy,
+                    anchorRef: restoreAnchor,
                     onConfirm: () => restore(entry.name),
                     onCancel: () => setConfirmRestore(null),
                   })
@@ -2311,9 +2537,16 @@ window.__ModuleLoader__.load({
                   icon: 'use',
                   title: t('backupRestoreBtn'),
                   disabled: busy,
+                  buttonRef: restoreAnchor,
+                  // 保留 mousedown 冒泡阻断:Popover 已把锚点算作内部,不再需要它防抖,
+                  // 但它是触发按钮的既有契约,删除属于无关重构。
                   onMouseDown: event => event.stopPropagation(),
                   onClick: () => setConfirmRestore(confirmRestore === entry.name ? null : entry.name),
-                })))))
+                })
+                  // 依次收:行 div → map 回调 → map → 备份列表 div → children.push
+                  )
+                })
+                ))
         }
       }
       return h('div', {
