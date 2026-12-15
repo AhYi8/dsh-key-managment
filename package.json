@@ -2,6 +2,9 @@
   "name": "dsh-key-managment",
   "version": "1.7.1",
   "type": "module",
+  "engines": {
+    "dsh": "<0.4.0"
+  },
   "description": "Per-provider API key pool with manual switching for DSH providers",
   "repository": {
     "type": "git",
@@ -41,7 +44,6 @@
     "theme.test.mjs",
     "popover.test.mjs",
     "quota-bridge.js",
-    "route-admission.js",
     "quota/**/*.js",
     "quota/NOTICE.md",
     "cordis.patch.yml",

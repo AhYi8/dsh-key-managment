@@ -20,7 +20,6 @@ import { dirname, join } from 'node:path'
 import { createClient as createWebdavClient } from 'webdav'
 import z from '@deepseek-ai/schemastery'
 import { probeKey } from './quota-bridge.js'
-import { admissionOf } from './route-admission.js'
 import { resolveQuotaAdapter } from './quota/registry.js'
 import { withCatalogBaseUrl } from './quota/credentials.js'
 import {
@@ -1714,17 +1713,18 @@ export function apply(ctx, config) {
     return () => { clearInterval(timer) }
   }, 'dsh-key-managment: WebDAV 定时备份')
 
-  // 路由只在同时注入 webServer 与 connection 的 fiber 上挂载:这条 API 能
-  // 增删密钥、恢复备份、改配置,必须逐请求向宿主 connection 服务问准入。
-  // 两个服务不齐时不挂载,而不是挂一条无人校验的路由。
-  // 不缓存 connection 对象:每次请求重新求值才能跟上服务重载,并在
-  // fiber 失活时拿到 Cordis 的 inactive 异常(由 admissionOf 兜成 503)。
-  ctx.inject(['webServer', 'connection'], (webCtx) => {
-    const admission = admissionOf(() => webCtx.connection)
+  // 访问控制交给宿主:WebRoute.auth 默认就是 required,WebServer 会在进入
+  // handler 前完成 Host/Origin 围栏与凭据校验,并把通过校验的 Peer 作为
+  // 第三个参数传进来。不要在这里再调 connection.admit——那个接口接受的是
+  // WebServer 的请求事实(headers/url/signal/socket),把原始 Node 请求喂进去
+  // 在当前宿主上判不出结果,会把已经认证过的请求误拒成 503。
+  ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
       path: API_PATH,
-      handler: async (req, res) => {
+      // 显式声明:认证是这条路线的契约,而不是依赖 WebRoute 的默认值。
+      auth: 'required',
+      handler: async (req, res, peer) => {
         const sendJson = (status, payload) => {
           res.writeHead(status, {
             'content-type': 'application/json; charset=utf-8',
@@ -1733,12 +1733,11 @@ export function apply(ctx, config) {
           })
           res.end(JSON.stringify(payload))
         }
-        // 准入先于一切:包括 OPTIONS 预检。预检如果能无条件放行,浏览器里
-        // 任何一个无关网页都能用 text/plain 简单请求绕过预检直接打到
-        // dispatch,把 deleteKey 之类的动作执行掉(读不到结果,但已生效)。
-        const rejection = admission(req)
-        if (rejection !== undefined) {
-          sendJson(rejection, { ok: false, error: '请求未通过宿主准入校验' })
+        // 兜底:要求认证的路由不会以空 Peer 进入 handler,但真出现了也绝不
+        // 放行。OPTIONS 预检同样走到这里——预检若能无条件放行,浏览器里任何
+        // 一个无关网页都能用 text/plain 简单请求绕过预检直接打到 dispatch。
+        if (peer === undefined) {
+          sendJson(403, { ok: false, error: '请求未通过宿主准入校验' })
           return
         }
         if (req.method === 'OPTIONS') {
