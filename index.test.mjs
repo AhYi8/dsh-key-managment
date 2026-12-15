@@ -8,7 +8,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, API_PATH } from './index.js'
@@ -219,13 +219,171 @@ test('index.js:probeStatus 返回空闲与队列剩余数(探测关闭时无在�
     const status = await api({ action: 'probeStatus' })
     assert.equal(status.ok, true)
     assert.equal(status.probing, null)
-    // 队列在启动时按状态文件顺序重建:池内两把 → 剩余 2。
+    // 探测关闭时队列仍随状态保留:池内两把 → 剩余 2。
     assert.equal(status.queued, 2)
     // 探测关闭:下一把未排程(空),倒计时基准为 0;now 供客户端抵消时钟偏差。
     assert.equal(status.next, null)
     assert.equal(status.nextAt, 0)
     assert.equal(status.enabled, false)
     assert.equal(typeof status.now, 'number')
+  })
+})
+
+test('index.js:重启后从持久化的探测队列继续,不回到供应商密钥顺序', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    // 虚构一个没有余额适配器的供应商:探测立即返回 unsupported,不会发起网络请求。
+    const provider = 'test-unsupported-probe'
+    const originalRef = 'TEST_UNSUPPORTED_PROBE_API_KEY'
+    const configureProvider = (ctx, credentials) => {
+      credentials.set(originalRef, 'sk-original')
+      ctx.llm.listConfigurableProviders = async () => [{
+        provider,
+        displayName: '测试供应商',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', provider],
+      }]
+      ctx.settings.describe = () => [{
+        ns: 'llm-pi-ai',
+        value: { providers: { [provider]: { apiKeyEnv: originalRef } } },
+      }]
+    }
+    const statePath = join(dir, 'key-managment-state.json')
+    const readQueue = async () => JSON.parse(await readFile(statePath, 'utf8')).probeQueue
+    const waitForQueue = async (expected) => {
+      const wanted = JSON.stringify(expected)
+      const deadline = Date.now() + 5_000
+      let actual
+      while (Date.now() < deadline) {
+        try {
+          actual = await readQueue()
+          if (JSON.stringify(actual) === wanted) return
+        } catch {
+          // 状态文件原子改名期间可能短暂读不到,继续重试。
+        }
+        await new Promise(resolve => setTimeout(resolve, 20))
+      }
+      assert.fail(`探测队列未按预期前进:${JSON.stringify(actual)}`)
+    }
+    const stopAll = () => {
+      for (const dispose of disposers.splice(0).reverse()) dispose()
+    }
+
+    // 第一个实例只负责建池:新密钥依次插到队首,得到的持久化顺序与供应商存储顺序不同。
+    const first = mockCtx(disposers)
+    configureProvider(first.ctx, first.credentials)
+    const firstApi = apiOf(first.ctx, disposers)
+    await firstApi({ action: 'adoptProvider', provider })
+    await firstApi({ action: 'addKey', provider, value: 'sk-second' })
+    await firstApi({ action: 'addKey', provider, value: 'sk-third' })
+    const initial = await readQueue()
+    assert.equal(initial.length, 3)
+    assert.notDeepEqual(initial, [
+      { provider, keyId: initial[2].keyId },
+      { provider, keyId: initial[1].keyId },
+      { provider, keyId: initial[0].keyId },
+    ])
+    const savedCredentials = new Map(first.credentials)
+    stopAll()
+
+    const startProbing = () => {
+      const instance = mockCtx(disposers)
+      for (const [ref, value] of savedCredentials) instance.credentials.set(ref, value)
+      configureProvider(instance.ctx, instance.credentials)
+      apiOf(instance.ctx, disposers, { quotaProbe: true, fairProbeIntervalSec: 3600 })
+    }
+
+    // 第二次启动:应从 initial[0] 继续,探完回队尾,而不是按状态文件顺序从 initial[2] 重来。
+    startProbing()
+    await waitForQueue([initial[1], initial[2], initial[0]])
+    stopAll()
+
+    // 再重启一次:上次的队首已经前进到 initial[1],这次应探它并继续后移。
+    startProbing()
+    await waitForQueue([initial[2], initial[0], initial[1]])
+  })
+})
+
+test('index.js:写盘等待期间卸载不会重新挂起探测等待定时器', { skip: process.platform !== 'win32' }, async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const statePath = join(dir, 'key-managment-state.json')
+    const pendingTimers = () => process.getActiveResourcesInfo().filter(kind => kind === 'Timeout').length
+    const baselineTimers = pendingTimers()
+    await writeFile(statePath, JSON.stringify({
+      version: 1,
+      providers: {
+        'minimax-cn': {
+          provider: 'minimax-cn',
+          displayName: 'MiniMax CN',
+          settingsNs: 'llm-pi-ai',
+          keyRef: 'MINIMAX_CN_API_KEY',
+          activeKeyId: 'k1',
+          keys: [{
+            id: 'k1',
+            alias: 'Key_1',
+            ref: 'KEYMGR_TEST_POOL',
+            createdAt: 1,
+            lastUsedAt: 0,
+            health: 'unknown',
+            cooldownUntil: 0,
+            cooldownLevel: 0,
+            cooldownReason: '',
+          }],
+        },
+      },
+      probeQueue: [{ provider: 'minimax-cn', keyId: 'k1' }],
+    }), 'utf8')
+
+    const { ctx, credentials } = mockCtx(disposers)
+    withAdoptableProvider(ctx, credentials)
+    credentials.set('KEYMGR_TEST_POOL', 'sk-pool')
+
+    // 卡住一次余额请求:先确认探测已在途,再把状态文件位置换成目录。
+    // Windows 上 rename 文件到已存在目录会以 EPERM 等瞬时错误失败并重试,
+    // 从而稳定地把卸载时机落在状态写盘的 await 里。
+    let releaseFetch
+    let markFetchStarted
+    const fetchStarted = new Promise(resolve => { markFetchStarted = resolve })
+    const realFetch = globalThis.fetch
+    globalThis.fetch = () => {
+      markFetchStarted()
+      return new Promise(resolve => {
+        releaseFetch = () => resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            base_resp: { status_code: 0 },
+            model_remains: [{ model_name: 'general', current_interval_remaining_percent: 50 }],
+          }),
+        })
+      })
+    }
+    try {
+      apiOf(ctx, disposers, { quotaProbe: true, fairProbeIntervalSec: 3600 })
+      await fetchStarted
+      await rename(statePath, `${statePath}.bak`)
+      await mkdir(statePath)
+      releaseFetch()
+
+      const deadline = Date.now() + 5_000
+      let writeInProgress = false
+      while (Date.now() < deadline) {
+        const entries = await readdir(dir)
+        if (entries.some(name => name.startsWith('key-managment-state.json.') && name.endsWith('.tmp'))) {
+          writeInProgress = true
+          break
+        }
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      assert.equal(writeInProgress, true, '探测结束后应进入状态写盘重试')
+
+      // 写盘重试还在等待时卸载插件;清理函数此时尚未看到新的探测定时器。
+      for (const dispose of disposers.splice(0).reverse()) dispose()
+      // 等重试全部失败、循环回到写盘之后的位置,若无停止复查会再挂一枚 3600 秒定时器。
+      await new Promise(resolve => setTimeout(resolve, 1_000))
+      assert.ok(pendingTimers() <= baselineTimers, `卸载后不应残留新的等待定时器:基线 ${baselineTimers} 个,当前 ${pendingTimers()} 个`)
+    } finally {
+      globalThis.fetch = realFetch
+    }
   })
 })
 
@@ -308,7 +466,8 @@ test('index.js:删除密钥后池子里不再有它', async () => {
     const api = apiOf(ctx, disposers)
 
     // 先纳管,再添加第二把:待删的是第二把(第一把是生效中的,不能删)。
-    await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+    const adopted = await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+    const first = adopted.providers[0].keys.find(k => k.alias === 'Key_1')
     const added = await api({ action: 'addKey', provider: 'minimax-cn', value: 'sk-second' })
     assert.equal(added.ok, true)
     const second = added.providers[0].keys.find(k => k.alias === 'Key_2')
@@ -319,6 +478,9 @@ test('index.js:删除密钥后池子里不再有它', async () => {
     // 池子里只剩一把,被删的那把不在了。
     assert.equal(deleted.providers[0].keyCount, 1)
     assert.equal(deleted.providers[0].keys.some(k => k.id === second.id), false)
+    // 持久化队列也不能留着已删除目标,否则重启后会为一个不存在的密钥保留调度空位。
+    const disk = JSON.parse(await readFile(join(dir, 'key-managment-state.json'), 'utf8'))
+    assert.deepEqual(disk.probeQueue, [{ provider: 'minimax-cn', keyId: first.id }])
   })
 })
 

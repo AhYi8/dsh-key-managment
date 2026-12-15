@@ -55,9 +55,10 @@ import {
   parseAction,
   parseBatchEntries,
   pickNextKeyId,
-  buildProbeQueue,
   pickProbeTarget,
+  pruneProbeQueue,
   requeueProbe,
+  restoreProbeQueue,
   projectProvider,
   settleKeyHealth,
   shouldRotateCalls,
@@ -172,11 +173,6 @@ export function apply(ctx, config) {
   const quotaInflight = new Map()
   /** 余额快照的持久化文件路径:与状态文件分开,避免互相干扰。 */
   const quotaPath = join(dirname(statePath), 'key-managment-quota.json')
-  /**
-   * 公平调度探测队列(内存态):探测完成回队尾,新纳管密钥插队首,
-   * 被删除的密钥在调度时剔除;重启后由探测循环按状态文件顺序重建。
-   */
-  const probeQueue = []
   /** 公平调度正在探测的目标:供界面状态行展示"正在检查哪把密钥"。 */
   let probeStatus = null
   /** 实例是否已被卸载:卸载后不再探测与落盘,避免旧实例覆盖新实例的状态。 */
@@ -444,9 +440,8 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 快照没有变化就不落盘:公平调度永不停止,若每把都写一次盘,
-   * profile 目录每 n 秒就被写一次(Windows 上还会引来杀软扫描),
-   * 界面会出现周期性卡顿——绝大多数探测结果与上一轮完全相同。
+   * 余额快照没有变化就不落盘:探测进度要求状态文件每轮保存,但余额快照
+   * 体积更大且绝大多数结果与上一轮完全相同,不应跟着每轮重写。
    * fetchedAt 每次探测必然变化,比较业务字段时剔除它。
    */
   function stripTimestamp(snapshot) {
@@ -473,8 +468,8 @@ export function apply(ctx, config) {
   /**
    * 探测一把密钥并落定健康状态(公平调度循环的探测单元)。
    *
-   * 与整轮扫描时代不同,这里每把探完即落盘:循环节奏是"探一把 → 等 n 秒",
-   * 再攒一整轮的状态一起写,一次卸载就可能丢掉几十秒的探测结论。
+   * 余额快照在本函数内落盘;健康状态与探测队列由调度循环在目标回队后
+   * 一起写入状态文件,避免"结果已写、进度没写"导致重启后重复探测。
    * record/key 都取活对象:探测的 await 期间定时同步可能已整体替换
    * state.providers,写进旧引用的结论会随落盘丢失(原审查 P0-1/P0-2)。
    */
@@ -490,14 +485,13 @@ export function apply(ctx, config) {
     const payload = await probeKey(ctx, record, key, profile, quotaStore, quotaInflight, true)
     // 卸载后放弃落盘:旧实例不得覆盖新实例已写好的文件。
     if (disposed) return
-    const settled = settleKeyHealth(state.providers, record.provider, key.id, payload, Date.now())
+    settleKeyHealth(state.providers, record.provider, key.id, payload, Date.now())
     // 密钥可能在探测的 await 期间被删除:删除路径先清过一次快照,
     // 但晚于本次 probeKey 的写入,这里按活池子复核,避免孤儿条目
     // 随快照文件永久残留(公平调度永不停,命中概率远高于整轮扫描时代)。
     if (liveKeyOf(record.provider, key.id) === undefined) {
       quotaStore.delete(cacheKey)
     }
-    if (settled.changed) await persist()
     await persistQuotaIfChanged(cacheKey, previousSnapshot)
   }
 
@@ -520,7 +514,7 @@ export function apply(ctx, config) {
    * 不可选的密钥会被跳过,得到的就是"如果现在出发,先探哪把"。
    */
   function peekNextTarget() {
-    const { target } = pickProbeTarget([...probeQueue], state.providers, Date.now(), quotaAdapterIdOf)
+    const { target } = pickProbeTarget([...state.probeQueue], state.providers, Date.now(), quotaAdapterIdOf)
     return target
   }
 
@@ -566,7 +560,7 @@ export function apply(ctx, config) {
       nextAt: enabled ? probeNextAt : 0,
       now,
       enabled,
-      queued: probeQueue.length,
+      queued: state.probeQueue.length,
     }
   }
 
@@ -584,9 +578,7 @@ export function apply(ctx, config) {
       // 等状态读盘 + 首次扫描结束再开跑:否则探测拿不到供应商 profile。
       await startupReady
       if (stopped || disposed) return
-      // 队列不落盘:每次启动按状态文件中已纳管供应商顺序重建。
-      probeQueue.length = 0
-      probeQueue.push(...buildProbeQueue(state.providers))
+      // 队列已随状态文件恢复:直接从上次保存的位置继续,不再按供应商顺序重建。
       while (!stopped) {
         if (disposed) return
         if (live(config, 'quotaProbe', true) !== true) {
@@ -597,7 +589,7 @@ export function apply(ctx, config) {
           await sleep(5_000)
           continue
         }
-        const { target, exhausted } = pickProbeTarget(probeQueue, state.providers, Date.now(), quotaAdapterIdOf)
+        const { target, exhausted } = pickProbeTarget(state.probeQueue, state.providers, Date.now(), quotaAdapterIdOf)
         if (exhausted) {
           // 全池不可探(空池/全部 invalid/全部冷却中):休眠一个间隔再扫,
           // 不得空转打满 CPU;冷却到期后密钥自然恢复参选。
@@ -619,7 +611,16 @@ export function apply(ctx, config) {
         }
         // 卸载后不再回队与等待:立即退出循环。
         if (stopped || disposed) return
-        requeueProbe(probeQueue, state.providers, target)
+        requeueProbe(state.probeQueue, state.providers, target)
+        // 队列前进与本次健康结论一起落盘:只写健康不写队列会让重启后从头再探。
+        // 写盘失败不中断循环,磁盘保留上次成功位置,下一次探测结束后再整体追上。
+        try {
+          await persist()
+        } catch (error) {
+          ctx.logger.warn(`后台探测进度落盘失败: ${error?.message ?? error}`)
+        }
+        // 写盘等待期间插件可能已卸载:清理函数已执行,不能再挂起新的等待定时器。
+        if (stopped || disposed) return
         // 记录下一轮时刻再睡:界面状态行据此显示倒计时。
         probeNextAt = Date.now() + fairProbeGapMs()
         await sleep(fairProbeGapMs())
@@ -685,7 +686,7 @@ export function apply(ctx, config) {
     const firstKey = { id: newKeyId(), alias: 'Key_1', ref, createdAt: Date.now(), lastUsedAt: Date.now(), health: 'unknown', cooldownUntil: 0, cooldownLevel: 0, cooldownReason: '' }
     record.keys = [firstKey]
     // 新纳管的供应商插公平调度队列队首:下一次调度立即探测。
-    probeQueue.unshift({ provider, keyId: firstKey.id })
+    state.probeQueue.unshift({ provider, keyId: firstKey.id })
     // 当前生效的就是这把。
     record.activeKeyId = record.keys[0].id
     record.lastRotatedAt = Date.now()
@@ -698,6 +699,7 @@ export function apply(ctx, config) {
       // 会留下一把无人管理的明文密钥(界面也删不掉),必须补偿清理。
       try { await ctx.credentials.unset(ref) } catch { /* 尽力清理 */ }
       delete state.providers[provider]
+      state.probeQueue = pruneProbeQueue(state.probeQueue, state.providers)
       found.managed = false
       throw error
     }
@@ -984,7 +986,7 @@ export function apply(ctx, config) {
       cooldownReason: '',
     })
     // 新密钥插公平调度队列的队首:下一次调度立即探测它。
-    probeQueue.unshift({ provider: liveRecord.provider, keyId: newId })
+    state.probeQueue.unshift({ provider: liveRecord.provider, keyId: newId })
     return null
   }
 
@@ -1001,6 +1003,7 @@ export function apply(ctx, config) {
       // 凭据已删,池子里却留着这把指向空凭据的密钥。
       const liveRecord = recordOf(record.provider) ?? record
       liveRecord.keys = liveRecord.keys.filter(key => !createdRefs.includes(key.ref))
+      state.probeQueue = pruneProbeQueue(state.probeQueue, state.providers)
       throw error
     }
   }
@@ -1082,6 +1085,7 @@ export function apply(ctx, config) {
     } catch {
       // 凭据清不掉不阻塞删除:状态文件已不含该引用,残留值无害。
     }
+    state.probeQueue = pruneProbeQueue(state.probeQueue, state.providers)
     await persist()
     await persistQuota()
     return view(provider)
@@ -1100,6 +1104,7 @@ export function apply(ctx, config) {
       }
     }
     delete state.providers[provider]
+    state.probeQueue = pruneProbeQueue(state.probeQueue, state.providers)
     await persist()
     await persistQuota()
     // 目录标记只在内存里(不落盘),改完不必再写一次状态文件。
@@ -1624,6 +1629,7 @@ export function apply(ctx, config) {
     // 必须尽力清理;persist 失败同理(状态未落盘,新引用同样是孤儿)。
     const appliedRefs = []
     const previousProviders = state.providers
+    const previousQueue = state.probeQueue
     try {
       for (const entry of plan.refsToSet) {
         await ctx.credentials.set(entry.ref, entry.value)
@@ -1640,12 +1646,15 @@ export function apply(ctx, config) {
         }
       }
       state.providers = plan.providers
+      // 恢复的是另一份密钥池:旧队列的 keyId 已无意义,按恢复后的池重新排。
+      state.probeQueue = restoreProbeQueue([], state.providers)
       await persist()
     } catch (error) {
       // persist 失败时内存态必须一并回滚:只回滚凭据会留下"内存=恢复后、
       // 磁盘=恢复前"的混合态,后续 syncProvidersFromDisk 的并集合并会把
       // 两边记录混在一起,旧记录引用的池凭据还已被清掉,指向空值。
       state.providers = previousProviders
+      state.probeQueue = previousQueue
       for (const ref of appliedRefs) {
         try { await ctx.credentials.unset(ref) } catch { /* 尽力清理 */ }
       }

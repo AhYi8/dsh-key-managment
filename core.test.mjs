@@ -17,8 +17,10 @@ import {
   parseAction,
   buildProbeQueue,
   pickProbeTarget,
+  pruneProbeQueue,
   pickNextKeyId,
   requeueProbe,
+  restoreProbeQueue,
   projectProvider,
   QUOTA_COOLDOWN_MS,
   BALANCE_COOLDOWN_MS,
@@ -261,6 +263,54 @@ test('normalizeState 修复残缺状态文件', () => {
   assert.equal(good.keys.length, 2)
   assert.equal(good.keys[1].alias, 'Key_1')
   assert.equal(good.keys[1].createdAt, 0)
+})
+
+test('normalizeState 恢复持久化的探测队列并补齐缺失密钥', () => {
+  const providers = {
+    alpha: { keyRef: 'ALPHA_API_KEY', keys: [{ id: 'a1', ref: 'A_1' }, { id: 'a2', ref: 'A_2' }] },
+    beta: { keyRef: 'BETA_API_KEY', keys: [{ id: 'b1', ref: 'B_1' }] },
+  }
+  const saved = {
+    providers,
+    probeQueue: [
+      { provider: 'beta', keyId: 'b1' },
+      { provider: 'alpha', keyId: 'a2' },
+      { provider: 'alpha', keyId: 'a2' },
+      { provider: 'alpha', keyId: 'gone' },
+      { provider: 'ghost', keyId: 'b1' },
+      null,
+    ],
+  }
+  const order = state => state.probeQueue.map(target => `${target.provider}/${target.keyId}`)
+
+  // 保存的顺序必须保留:重复项、已删除目标和非法条目被剔除,a1 是唯一缺失项,补到队尾。
+  assert.deepEqual(order(normalizeState(saved)), ['beta/b1', 'alpha/a2', 'alpha/a1'])
+  // 老状态文件没有队列:回退为供应商、密钥的存储顺序。
+  assert.deepEqual(order(normalizeState({ providers })), ['alpha/a1', 'alpha/a2', 'beta/b1'])
+  // 队列字段形状损坏同样不能阻塞启动。
+  assert.deepEqual(order(normalizeState({ providers, probeQueue: 'broken' })), ['alpha/a1', 'alpha/a2', 'beta/b1'])
+})
+
+test('pruneProbeQueue 只清理失效目标,恢复时每个目标只保留一次', () => {
+  const providers = {
+    alpha: { provider: 'alpha', keyRef: 'ALPHA_API_KEY', keys: [{ id: 'a1', ref: 'A_1' }, { id: 'a2', ref: 'A_2' }] },
+  }
+  const dirty = [
+    { provider: 'alpha', keyId: 'a2' },
+    { provider: 'alpha', keyId: 'gone' },
+    { provider: 'alpha', keyId: 'a1' },
+    { provider: 'alpha', keyId: 'a2' },
+  ]
+
+  // 删除密钥的路径不能把不在队列里的在途密钥补回来。
+  assert.deepEqual(pruneProbeQueue(dirty, providers), [
+    { provider: 'alpha', keyId: 'a2' },
+    { provider: 'alpha', keyId: 'a1' },
+  ])
+  assert.deepEqual(restoreProbeQueue(dirty, providers), [
+    { provider: 'alpha', keyId: 'a2' },
+    { provider: 'alpha', keyId: 'a1' },
+  ])
 })
 
 test('parseBatchEntries 逐行解析,支持「名称|密钥」与注释行', async () => {
@@ -536,6 +586,9 @@ test('requeueProbe 探测完成后回队尾,目标已删除时不回队', () => 
   // 目标已被删除:不回队,避免幽灵目标无限循环探测。
   requeueProbe(queue, providers, { provider: 'alpha', keyId: 'gone' })
   requeueProbe(queue, providers, { provider: 'removed', keyId: 'a1' })
+  assert.equal(queue.length, 2)
+  // 恢复路径可能已经把目标放回队列:重复回队会让同一把连探两次。
+  requeueProbe(queue, providers, { provider: 'alpha', keyId: 'a1' })
   assert.equal(queue.length, 2)
 })
 

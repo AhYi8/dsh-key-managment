@@ -6,7 +6,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto'
 
-/** 状态文档版本;字段或语义变化时递增。 */
+/** 状态文档版本;不兼容的字段或语义变化时递增,可忽略的增量字段不递增。 */
 export const STATE_VERSION = 1
 
 /** 密钥值的长度上限:防御性拒绝异常长的粘贴内容。 */
@@ -186,6 +186,11 @@ export function normalizeState(raw) {
   const state = {
     version: STATE_VERSION,
     providers: {},
+    /**
+     * 后台探测队列:与密钥池一起持久化,重启后从这里接着探。
+     * 这里先按当前池规范化,旧文件没有该字段时回退为初始顺序。
+     */
+    probeQueue: [],
   }
   if (raw === null || typeof raw !== 'object') return state
   const providers = raw.providers
@@ -225,6 +230,7 @@ export function normalizeState(raw) {
       }
     }
   }
+  state.probeQueue = restoreProbeQueue(raw.probeQueue, state.providers)
   return state
 }
 
@@ -812,9 +818,8 @@ export function shouldRotateInterval(rotation, lastRotatedAt, now) {
 /**
  * 公平调度探测队列:按已纳管供应商顺序展开为待探目标列表。
  *
- * 队列是内存态:探测完成的密钥回到队尾,新纳管的密钥插队首,
- * 被删除的密钥在调度时剔除——磁盘上不落队列,重启后按状态文件
- * 顺序重建即可,顺序本身没有持久化价值。
+ * 仅用于首次生成或迁移:已有持久化队列时由 restoreProbeQueue 保留原顺序,
+ * 只把当前池中缺失的密钥补到队尾。新纳管的密钥仍由宿主插到队首。
  *
  * @param providers 状态里的供应商集合(state.providers)
  * @returns {{provider: string, keyId: string}[]} 初始队列(队首在前)
@@ -828,6 +833,59 @@ export function buildProbeQueue(providers) {
       if (key === null || typeof key !== 'object' || typeof key.id !== 'string') continue
       queue.push({ provider: record.provider, keyId: key.id })
     }
+  }
+  return queue
+}
+
+/**
+ * 清理探测队列里的失效目标(原位顺序保留,不补入缺失密钥)。
+ *
+ * 删除密钥或取消纳管时使用:此时可能正有密钥在探测途中,不在队列里;
+ * 若在这里补入缺失密钥,探测完成后回队会产生重复目标。
+ *
+ * @param queue 持久化或内存中的探测队列
+ * @param providers 当前供应商集合
+ * @returns {{provider: string, keyId: string}[]} 过滤后的新队列
+ */
+export function pruneProbeQueue(queue, providers) {
+  const pruned = []
+  if (!Array.isArray(queue) || providers === null || typeof providers !== 'object') return pruned
+  const seen = new Set()
+  for (const target of queue) {
+    if (target === null || typeof target !== 'object') continue
+    const provider = target.provider
+    const keyId = target.keyId
+    if (typeof provider !== 'string' || typeof keyId !== 'string') continue
+    const record = providers[provider]
+    if (record === null || typeof record !== 'object' || !Array.isArray(record.keys)) continue
+    if (!record.keys.some(entry => entry?.id === keyId)) continue
+    const identity = `${provider}\u0000${keyId}`
+    if (seen.has(identity)) continue
+    seen.add(identity)
+    pruned.push({ provider, keyId })
+  }
+  return pruned
+}
+
+/**
+ * 恢复持久化探测队列:保留有效目标的原顺序,再把当前池里缺失的密钥补到队尾。
+ *
+ * 补到队尾而不是重置:旧版本状态、手工改档或备份恢复可能让队列缺少部分密钥,
+ * 但已经探过的顺序仍应保留;补尾能保证不漏探,又不会把进度拉回起点。
+ * 每把密钥最多出现一次。
+ *
+ * @param saved 持久化队列;缺失或非法时视为空
+ * @param providers 当前供应商集合
+ * @returns {{provider: string, keyId: string}[]} 可继续调度的队列
+ */
+export function restoreProbeQueue(saved, providers) {
+  const queue = pruneProbeQueue(saved, providers)
+  const seen = new Set(queue.map(target => `${target.provider}\u0000${target.keyId}`))
+  for (const target of buildProbeQueue(providers)) {
+    const identity = `${target.provider}\u0000${target.keyId}`
+    if (seen.has(identity)) continue
+    seen.add(identity)
+    queue.push(target)
   }
   return queue
 }
@@ -896,6 +954,8 @@ export function requeueProbe(queue, providers, target) {
   const record = providers?.[target.provider]
   if (record === undefined || !Array.isArray(record.keys)) return
   if (!record.keys.some(entry => entry?.id === target.keyId)) return
+  // 持久化恢复或其它调度路径可能已把目标放回队列:不能重复追加,否则同一把会被连续探两次。
+  if (queue.some(entry => entry?.provider === target.provider && entry?.keyId === target.keyId)) return
   queue.push({ provider: target.provider, keyId: target.keyId })
 }
 
