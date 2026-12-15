@@ -1,6 +1,6 @@
 {
   "name": "dsh-key-managment",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "type": "module",
   "engines": {
     "dsh": "<0.4.0"
