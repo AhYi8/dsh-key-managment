@@ -513,16 +513,19 @@ test('probeKey 把适配器声明的预算真正交给 AbortSignal.timeout', asy
   globalThis.fetch = fetchFn
   try {
     const ctx = { credentials: { async resolve() { return { value: 'sk-test' } } } }
+    const cache = new Map()
     const payload = await probeKey(
       ctx,
       { provider: 'magpie' },
       { id: 'k1', ref: 'R' },
       { baseURL: 'http://127.0.0.1:3425/v1' },
-      new Map(),
+      cache,
       new Map(),
       true,
     )
     assert.equal(payload.status, 'ok')
+    // 网络查询不再直接写缓存:提交权归调用方,取消后的迟到结果才不会被偷偷落盘。
+    assert.equal(cache.size, 0)
     assert.equal(seen, magpieAdapter.queryTimeoutMs, '真实链路必须用适配器声明的预算')
   } finally {
     AbortSignal.timeout = realTimeout

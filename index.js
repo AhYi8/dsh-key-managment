@@ -76,7 +76,7 @@ export const inject = ['llm', 'credentials', 'webServer']
 export const Config = z.object({
   /** 是否启用密钥余额探测(探测关闭时界面只展示历史快照)。 */
   quotaProbe: z.boolean().default(true).volatile(),
-  /** 公平调度探测间隔(秒):上一次探测结束后等待的秒数,默认 10 秒。 */
+  /** 单供应商探测间隔(秒):同一供应商上一次探测结束后等待的秒数,默认 10 秒。 */
   fairProbeIntervalSec: z.number().step(1).min(1).max(3600).default(10).volatile(),
   /** 调用遇密钥失效或额度不足时自动换钥重发(兜底),默认开启。 */
   fallbackOnFailure: z.boolean().default(true).volatile(),
@@ -173,8 +173,18 @@ export function apply(ctx, config) {
   const quotaInflight = new Map()
   /** 余额快照的持久化文件路径:与状态文件分开,避免互相干扰。 */
   const quotaPath = join(dirname(statePath), 'key-managment-quota.json')
-  /** 公平调度正在探测的目标:供界面状态行展示"正在检查哪把密钥"。 */
-  let probeStatus = null
+  /** 每个供应商一个独立工作器:互不共享队列与等待定时器。 */
+  const probeWorkers = new Map()
+  /** 控制面是否已启动;启动闸门放行前不能探测。 */
+  let probeEngineReady = false
+  /** 调度控制面是否已停止;停止后迟到的工作器不得再补起新循环。 */
+  let probeEngineStopped = false
+  /** 探测代次:恢复备份时递增,旧代次结果即使晚到也无权提交。 */
+  let probeEpoch = 0
+  /** 恢复备份期间暂停工作器对账,避免旧工作器退出时又用旧状态补起新循环。 */
+  let probeMaintenanceDepth = 0
+  /** 正在移除的供应商:清理凭据的 await 期间禁止对账把它重新拉起。 */
+  const retiringProviders = new Set()
   /** 实例是否已被卸载:卸载后不再探测与落盘,避免旧实例覆盖新实例的状态。 */
   let disposed = false
   /** 配置编辑器;由 ctx.inject 异步补齐。 */
@@ -309,6 +319,18 @@ export function apply(ctx, config) {
     return persistTail
   }
 
+  /**
+   * 把后台自动变更(自动轮换、失败换钥等)排入与 API 共用的串行队列。
+   *
+   * 恢复备份会分多个 await 替换凭据与状态;轮换若绕过此队列,可能在恢复
+   * 中途把旧池密钥写回原始引用。任务失败由调用方处理,队列本身继续可用。
+   */
+  function enqueueMutation(task) {
+    const run = mutationTail.catch(() => {}).then(task)
+    mutationTail = run.then(() => {}, () => {})
+    return run
+  }
+
   function recordOf(provider) {
     return state.providers[provider]
   }
@@ -324,6 +346,19 @@ export function apply(ctx, config) {
     const record = recordOf(provider)
     if (record === undefined || !Array.isArray(record.keys)) return undefined
     return record.keys.find(entry => entry?.id === keyId)
+  }
+
+  /**
+   * 原位清理某供应商的探测队列。
+   *
+   * 工作器用队列数组身份识别自己的供应商代次,普通删钥不能换掉数组;
+   * 否则在途密钥完成后会误以为供应商已被移除,导致它从队列里永久消失。
+   */
+  function pruneProviderProbeQueue(provider, record) {
+    const queue = state.probeQueues[provider]
+    if (!Array.isArray(queue)) return
+    const pruned = pruneProbeQueue(queue, record)
+    queue.splice(0, queue.length, ...pruned)
   }
 
   function requireRecord(provider) {
@@ -449,6 +484,17 @@ export function apply(ctx, config) {
     const { fetchedAt, ...rest } = snapshot
     return rest
   }
+
+  /**
+   * 提交一次余额探测快照。
+   *
+   * 网络查询与缓存写入分离:只有仍有权提交的工作器或手动调用才写这里,
+   * 被取消、卸载或状态已失效的迟到响应因此不会污染内存与快照文件。
+   */
+  function commitQuotaSnapshot(cacheKey, payload) {
+    if (payload?.status === 'ok') quotaStore.set(cacheKey, payload)
+  }
+
   async function persistQuotaIfChanged(cacheKey, previousSnapshot) {
     const nextSnapshot = quotaStore.get(cacheKey)
     if (JSON.stringify(stripTimestamp(previousSnapshot)) === JSON.stringify(stripTimestamp(nextSnapshot))) return
@@ -466,174 +512,292 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 探测一把密钥并落定健康状态(公平调度循环的探测单元)。
+   * 探测一把密钥并落定健康状态(单个供应商工作器的探测单元)。
    *
-   * 余额快照在本函数内落盘;健康状态与探测队列由调度循环在目标回队后
+   * 余额快照在本函数内落盘;健康状态与探测队列由工作器在目标回队后
    * 一起写入状态文件,避免"结果已写、进度没写"导致重启后重复探测。
    * record/key 都取活对象:探测的 await 期间定时同步可能已整体替换
-   * state.providers,写进旧引用的结论会随落盘丢失(原审查 P0-1/P0-2)。
+   * state.providers,写进旧引用的结论会随落盘丢失。
+   *
+   * @param isActive 工作器代次是否仍有效;停用、移除、恢复备份后返回 false
    */
-  async function probeOne(provider, keyId) {
+  async function probeOne(provider, keyId, isActive) {
     const record = recordOf(provider)
-    if (record === undefined) return
+    if (record === undefined) return false
     const key = record.keys.find(entry => entry?.id === keyId)
-    if (key === undefined) return
+    if (key === undefined) return false
     const profile = profileOf(record.provider)
     // force=true:后台调度是唯一刷新通道,不受 TTL 短路。
     const cacheKey = `${record.provider}\u0000${key.id}`
     const previousSnapshot = quotaStore.get(cacheKey)
     const payload = await probeKey(ctx, record, key, profile, quotaStore, quotaInflight, true)
-    // 卸载后放弃落盘:旧实例不得覆盖新实例已写好的文件。
-    if (disposed) return
-    settleKeyHealth(state.providers, record.provider, key.id, payload, Date.now())
-    // 密钥可能在探测的 await 期间被删除:删除路径先清过一次快照,
-    // 但晚于本次 probeKey 的写入,这里按活池子复核,避免孤儿条目
-    // 随快照文件永久残留(公平调度永不停,命中概率远高于整轮扫描时代)。
-    if (liveKeyOf(record.provider, key.id) === undefined) {
+    // 密钥可能在 await 期间被删除:删除路径先清过快照,晚到的探测结果必须及时清掉,
+    // 否则孤儿条目会随快照文件永久残留。清理后仍走一次变化判定以修正磁盘。
+    if (liveKeyOf(provider, keyId) === undefined) {
       quotaStore.delete(cacheKey)
+      if (!disposed) await persistQuotaIfChanged(cacheKey, previousSnapshot)
+      return false
     }
+    // 卸载、取消或代次失效:迟到的结果不得写入余额缓存、健康状态或快照文件。
+    if (disposed || !isActive()) return false
+    commitQuotaSnapshot(cacheKey, payload)
+    settleKeyHealth(state.providers, provider, keyId, payload, Date.now())
     await persistQuotaIfChanged(cacheKey, previousSnapshot)
+    return true
   }
 
-  /** 公平调度探测间隔(毫秒):每轮现读配置,改间隔下一轮即生效;非法值回落 10 秒。 */
+  /** 单供应商探测间隔(毫秒):每轮现读配置,改间隔下一轮即生效;非法值回落 10 秒。 */
   function fairProbeGapMs() {
     const seconds = Number(live(config, 'fairProbeIntervalSec', 10))
     return Math.max(1, Number.isFinite(seconds) ? Math.round(seconds) : 10) * 1000
   }
 
-  /**
-   * 下一轮探测的排程时刻(毫秒时间戳):每次进入间隔等待前写入,
-   * 供界面状态行做倒计时;0 表示未排程(开关关闭/正在探测中)。
-   */
-  let probeNextAt = 0
-
-  /**
-   * 预览下一个将被调度的目标(不改动真实队列)。
-   *
-   * pickProbeTarget 会原位修改队列,这里在浅拷贝上试选:
-   * 不可选的密钥会被跳过,得到的就是"如果现在出发,先探哪把"。
-   */
-  function peekNextTarget() {
-    const { target } = pickProbeTarget([...state.probeQueue], state.providers, Date.now(), quotaAdapterIdOf)
-    return target
-  }
-
-  /** 按目标解析展示名与别名;密钥已被删除时返回 undefined。 */
-  function targetView(target) {
-    if (target === undefined) return undefined
-    const record = recordOf(target.provider)
+  /** 按供应商与密钥 id 解析展示名和别名;密钥已删除时返回 undefined。 */
+  function targetView(provider, keyId) {
+    if (typeof keyId !== 'string') return undefined
+    const record = recordOf(provider)
     const key = record !== undefined && Array.isArray(record.keys)
-      ? record.keys.find(entry => entry?.id === target.keyId)
+      ? record.keys.find(entry => entry?.id === keyId)
       : undefined
     if (record === undefined || key === undefined) return undefined
     return { provider: record.provider, displayName: record.displayName, alias: key.alias }
   }
 
   /**
-   * 状态行视图:正在探测的密钥、下一个待调度的密钥与倒计时基准。
+   * 状态视图:按供应商返回正在探测的密钥、下一把待调度密钥与独立倒计时。
    *
-   * next/nextAt 让"探测间隙"也有的看:探测本身不到一秒,间隔等待占
-   * 绝大部分时间,只显示"正在探测"会几乎一直是空闲。
-   * now 随回包下发,客户端用它抵消与本机的时钟偏差,倒计时才准。
-   * 全部只读活对象:密钥或供应商被删时对应字段按空返回,不给陈旧名字。
+   * 顶层仍保留 probing/next/nextAt/queued 汇总字段兼容旧客户端:
+   * probing 取第一个在探目标,next 取最早到期的供应商。新客户端直接读
+   * providers 数组,才能同时展示并发探测的多个供应商。
    */
   function probeStatusView() {
     const now = Date.now()
-    const current = probeStatus
     const enabled = live(config, 'quotaProbe', true) === true
-    let probing
-    if (current !== null) {
-      const record = recordOf(current.provider)
-      const key = record !== undefined && Array.isArray(record.keys)
-        ? record.keys.find(entry => entry?.id === current.keyId)
-        : undefined
-      if (record !== undefined && key !== undefined) {
-        probing = { provider: record.provider, displayName: record.displayName, alias: key.alias }
+    const providers = []
+    let queued = 0
+    for (const record of Object.values(state.providers)) {
+      const provider = record.provider
+      const queue = Array.isArray(state.probeQueues[provider]) ? state.probeQueues[provider] : []
+      queued += queue.length
+      const worker = probeWorkers.get(provider)
+      const active = worker !== undefined && !worker.cancelled && !probeEngineStopped && !disposed ? worker : null
+      const probing = enabled && active !== null ? targetView(provider, active.currentKeyId) : undefined
+      let next
+      let nextAt = 0
+      if (enabled && active !== null && probing === undefined) {
+        // 试选只在浅拷贝上执行,不能为了展示提前改动真实队列。
+        const picked = pickProbeTarget([...queue], record, now, quotaAdapterIdOf(provider))
+        if (picked.target !== undefined && active.nextAt > 0) {
+          next = targetView(provider, picked.target)
+          if (next !== undefined) nextAt = active.nextAt
+        }
       }
+      providers.push({
+        provider,
+        displayName: record.displayName,
+        probing: probing ?? null,
+        next: next ?? null,
+        nextAt,
+        queued: queue.length,
+      })
     }
+    const activeEntry = providers.find(entry => entry.probing !== null)
+    const scheduled = providers
+      .filter(entry => entry.next !== null && entry.nextAt > 0)
+      .sort((left, right) => left.nextAt - right.nextAt)[0]
     return {
       ok: true,
-      probing: probing ?? null,
+      enabled,
+      now,
+      providers,
+      probing: activeEntry?.probing ?? null,
       // 开关关闭时调度器不会发起探测,"下一把"按空返回,界面才不会
       // 显示一个永远不会发生的排程。
-      next: enabled ? targetView(peekNextTarget()) ?? null : null,
-      nextAt: enabled ? probeNextAt : 0,
-      now,
-      enabled,
-      queued: state.probeQueue.length,
+      next: enabled ? scheduled?.next ?? null : null,
+      nextAt: enabled ? scheduled?.nextAt ?? 0 : 0,
+      queued,
     }
   }
 
-  // 公平调度后台探测:启动就绪即持续运行,探测开关开启期间永不停止。
-  // 节奏是"探一把 → 等 n 秒 → 探下一把"(间隔从上次探测结束后起算),
-  // 而不是整轮扫描后一次大等待;开关关闭时低频轮询配置,热生效。
+  /**
+   * 等待工作器自己的下一轮排程。
+   *
+   * 取消时同时清定时器并兑现 Promise,循环才能立即退出而不留下悬挂定时器。
+   * @returns {Promise<boolean>} true 表示自然到期,false 表示被取消
+   */
+  function waitInWorker(worker, ms) {
+    return new Promise(resolve => {
+      if (worker.cancelled) {
+        resolve(false)
+        return
+      }
+      let settled = false
+      const finish = value => {
+        if (settled) return
+        settled = true
+        if (worker.timer !== undefined) {
+          clearTimeout(worker.timer)
+          worker.timer = undefined
+        }
+        worker.wake = undefined
+        resolve(value)
+      }
+      worker.wake = () => finish(false)
+      worker.timer = setTimeout(() => finish(true), ms)
+    })
+  }
+
+  /** 取消一个工作器:清掉它的等待,在途结果由代次检查丢弃。 */
+  function cancelProbeWorker(worker) {
+    if (worker === undefined || worker.cancelled) return
+    worker.cancelled = true
+    worker.nextAt = 0
+    if (worker.wake !== undefined) worker.wake()
+  }
+
+  /** 工作器当前是否有权继续探测并提交结果。 */
+  function probeWorkerActive(worker) {
+    return !worker.cancelled
+      && !disposed
+      && !probeEngineStopped
+      && probeMaintenanceDepth === 0
+      && worker.epoch === probeEpoch
+      && live(config, 'quotaProbe', true) === true
+  }
+
+  /** 单个供应商的后台独立探测循环:一个在途、自己的间隔、自己的队列。 */
+  async function runProbeWorker(worker) {
+    const provider = worker.provider
+    while (probeWorkerActive(worker)) {
+      const record = recordOf(provider)
+      if (record === undefined) return
+      const queue = state.probeQueues[provider]
+      if (!Array.isArray(queue)) return
+      const picked = pickProbeTarget(queue, record, Date.now(), quotaAdapterIdOf(provider))
+      if (picked.exhausted) {
+        const gap = fairProbeGapMs()
+        worker.currentKeyId = null
+        worker.nextAt = Date.now() + gap
+        const slept = await waitInWorker(worker, gap)
+        worker.nextAt = 0
+        if (!slept) return
+        continue
+      }
+      const keyId = picked.target
+      worker.currentKeyId = keyId
+      worker.nextAt = 0
+      try {
+        await probeOne(provider, keyId, () => probeWorkerActive(worker))
+      } catch (error) {
+        ctx.logger.warn(`后台余额探测失败: ${error?.message ?? error}`)
+      } finally {
+        // 无论成败,界面都不应继续显示这把密钥"正在探测"。
+        worker.currentKeyId = null
+      }
+      // 队列仍属于本次工作器的供应商代次时才允许回队。停用后恢复时沿用
+      // 同一个队列;移除或恢复备份会换成新队列,迟到结果不能污染新进度。
+      if (state.probeQueues[provider] === queue) {
+        const liveRecord = recordOf(provider)
+        if (liveRecord !== undefined) requeueProbe(queue, liveRecord, keyId)
+      }
+      if (!probeWorkerActive(worker)) return
+      if (recordOf(provider) === undefined || state.probeQueues[provider] !== queue) return
+      // 队列前进与本次健康结论一起落盘。多个供应商并发完成时共用串行写盘,
+      // 每次实际序列化当时的共享状态,后一次写入会带上全部进度。
+      try {
+        await persist()
+      } catch (error) {
+        ctx.logger.warn(`后台探测进度落盘失败: ${error?.message ?? error}`)
+      }
+      if (!probeWorkerActive(worker)) return
+      const gap = fairProbeGapMs()
+      worker.nextAt = Date.now() + gap
+      const slept = await waitInWorker(worker, gap)
+      worker.nextAt = 0
+      if (!slept) return
+    }
+  }
+
+  /** 启动一个供应商的工作器;旧代次尚未退出时由对账函数等待其结束后再补起。 */
+  function startProbeWorker(provider) {
+    const worker = {
+      provider,
+      epoch: probeEpoch,
+      cancelled: false,
+      timer: undefined,
+      wake: undefined,
+      currentKeyId: null,
+      nextAt: 0,
+    }
+    probeWorkers.set(provider, worker)
+    void runProbeWorker(worker).catch((error) => {
+      ctx.logger.warn(`后台探测工作器异常退出: ${error?.message ?? error}`)
+    }).finally(() => {
+      if (worker.timer !== undefined) {
+        clearTimeout(worker.timer)
+        worker.timer = undefined
+      }
+      worker.currentKeyId = null
+      worker.nextAt = 0
+      if (probeWorkers.get(provider) === worker) probeWorkers.delete(provider)
+      if (!probeEngineStopped && !disposed && probeMaintenanceDepth === 0) reconcileProbeWorkers()
+    })
+  }
+
+  /**
+   * 控制面对账:启用的每个已纳管供应商恰有一个工作器,其它工作器全部停止。
+   * 不等待在途请求,只取消其提交资格;同供应商的新工作器等旧循环真正退出后再起。
+   */
+  function reconcileProbeWorkers() {
+    if (!probeEngineReady || probeEngineStopped || disposed || probeMaintenanceDepth > 0) return
+    const enabled = live(config, 'quotaProbe', true) === true
+    const desired = new Set(enabled
+      ? Object.keys(state.providers).filter(provider => !retiringProviders.has(provider))
+      : [])
+    for (const [provider, worker] of probeWorkers) {
+      if (!desired.has(provider)) {
+        cancelProbeWorker(worker)
+      }
+    }
+    if (!enabled) return
+    for (const provider of desired) {
+      if (probeWorkers.has(provider)) continue
+      const record = recordOf(provider)
+      if (record === undefined) continue
+      if (!Array.isArray(state.probeQueues[provider])) {
+        state.probeQueues[provider] = restoreProbeQueue([], record)
+      }
+      startProbeWorker(provider)
+    }
+  }
+
+  // 控制面只负责启动/停止各供应商的工作器,本身不参与探测节奏。
+  // 定时对账用于发现不经过插件动作的探测开关变更;每个工作器独立计时,
+  // 任一供应商的探测、写盘或长间隔都不会挡住其它供应商。
   ctx.effect(() => {
     let stopped = false
-    // 挂起的等待定时器:卸载时要一并取消,否则进程会多等一个间隔才退出。
-    let pending = undefined
-    const sleep = ms => new Promise(resolve => {
-      pending = setTimeout(resolve, ms)
-    }).then(() => { pending = undefined })
+    let monitorTimer
     void (async () => {
       // 等状态读盘 + 首次扫描结束再开跑:否则探测拿不到供应商 profile。
       await startupReady
       if (stopped || disposed) return
-      // 队列已随状态文件恢复:直接从上次保存的位置继续,不再按供应商顺序重建。
-      while (!stopped) {
-        if (disposed) return
-        if (live(config, 'quotaProbe', true) !== true) {
-          // 开关关闭:低频轮询配置,重新开启后立即恢复调度;状态行同步清空,
-          // 下一次探测时刻未知,置 0 让界面不显示倒计时。
-          probeStatus = null
-          probeNextAt = 0
-          await sleep(5_000)
-          continue
-        }
-        const { target, exhausted } = pickProbeTarget(state.probeQueue, state.providers, Date.now(), quotaAdapterIdOf)
-        if (exhausted) {
-          // 全池不可探(空池/全部 invalid/全部冷却中):休眠一个间隔再扫,
-          // 不得空转打满 CPU;冷却到期后密钥自然恢复参选。
-          probeStatus = null
-          probeNextAt = Date.now() + fairProbeGapMs()
-          await sleep(fairProbeGapMs())
-          continue
-        }
-        // 标记当前正在探测的密钥:界面的状态行据此实时展示进度。
-        probeStatus = { provider: target.provider, keyId: target.keyId, startedAt: Date.now() }
-        probeNextAt = 0
-        try {
-          await probeOne(target.provider, target.keyId)
-        } catch (error) {
-          ctx.logger.warn(`后台余额探测失败: ${error?.message ?? error}`)
-        } finally {
-          // 无论成败,这把已探完:状态行不得滞留在上一把上。
-          probeStatus = null
-        }
-        // 卸载后不再回队与等待:立即退出循环。
-        if (stopped || disposed) return
-        requeueProbe(state.probeQueue, state.providers, target)
-        // 队列前进与本次健康结论一起落盘:只写健康不写队列会让重启后从头再探。
-        // 写盘失败不中断循环,磁盘保留上次成功位置,下一次探测结束后再整体追上。
-        try {
-          await persist()
-        } catch (error) {
-          ctx.logger.warn(`后台探测进度落盘失败: ${error?.message ?? error}`)
-        }
-        // 写盘等待期间插件可能已卸载:清理函数已执行,不能再挂起新的等待定时器。
-        if (stopped || disposed) return
-        // 记录下一轮时刻再睡:界面状态行据此显示倒计时。
-        probeNextAt = Date.now() + fairProbeGapMs()
-        await sleep(fairProbeGapMs())
-      }
+      probeEngineReady = true
+      reconcileProbeWorkers()
+      monitorTimer = setInterval(() => {
+        if (!stopped && !disposed) reconcileProbeWorkers()
+      }, 1_000)
     })()
     return () => {
       stopped = true
-      if (pending !== undefined) {
-        clearTimeout(pending)
-        pending = undefined
+      probeEngineReady = false
+      probeEngineStopped = true
+      if (monitorTimer !== undefined) {
+        clearInterval(monitorTimer)
+        monitorTimer = undefined
       }
+      for (const worker of probeWorkers.values()) cancelProbeWorker(worker)
     }
-  }, 'dsh-key-managment: 公平调度探测循环')
+  }, 'dsh-key-managment: 按供应商并发探测控制')
 
   /**
    * 扫描 llm 目录 + settings 命名空间:
@@ -685,8 +849,8 @@ export function apply(ctx, config) {
     const record = newProviderRecord(found.provider, found.displayName, found.settingsNs, found.keyRef)
     const firstKey = { id: newKeyId(), alias: 'Key_1', ref, createdAt: Date.now(), lastUsedAt: Date.now(), health: 'unknown', cooldownUntil: 0, cooldownLevel: 0, cooldownReason: '' }
     record.keys = [firstKey]
-    // 新纳管的供应商插公平调度队列队首:下一次调度立即探测。
-    state.probeQueue.unshift({ provider, keyId: firstKey.id })
+    // 新纳管的供应商拥有自己的独立队列:工作器启动后立即探测。
+    state.probeQueues[provider] = [firstKey.id]
     // 当前生效的就是这把。
     record.activeKeyId = record.keys[0].id
     record.lastRotatedAt = Date.now()
@@ -699,10 +863,11 @@ export function apply(ctx, config) {
       // 会留下一把无人管理的明文密钥(界面也删不掉),必须补偿清理。
       try { await ctx.credentials.unset(ref) } catch { /* 尽力清理 */ }
       delete state.providers[provider]
-      state.probeQueue = pruneProbeQueue(state.probeQueue, state.providers)
+      delete state.probeQueues[provider]
       found.managed = false
       throw error
     }
+    reconcileProbeWorkers()
     return view(provider)
   }
 
@@ -744,6 +909,10 @@ export function apply(ctx, config) {
     const probeUnknown = options.probeUnknown !== false
     const total = requireRecord(provider).keys.length
     for (let attempt = 0; attempt < total; attempt += 1) {
+      // 轮换不经过 API 变更队列,可能与备份恢复或取消纳管并行;探测前记下代次,
+      // 若期间密钥池已被替换,旧凭据结果不得提交,更不能继续激活下一把。
+      if (disposed || probeMaintenanceDepth > 0 || retiringProviders.has(provider)) return false
+      const epoch = probeEpoch
       // 每轮重新取活记录:探测期间的 await 可能让 60 秒定时同步整体替换
       // state.providers,手里的旧 record 会成为孤儿——游标推进与候选判定
       // 都必须落在活对象上,否则会反复选中同一把密钥。
@@ -758,6 +927,12 @@ export function apply(ctx, config) {
       const candidate = liveKeyOf(provider, nextId) ?? key
       if (probeUnknown && (candidate.health ?? 'unknown') === 'unknown') {
         const payload = await probeKey(ctx, record, key, profileOf(provider), quotaStore, quotaInflight, true)
+        if (disposed || probeMaintenanceDepth > 0 || probeEpoch !== epoch || retiringProviders.has(provider)) {
+          return false
+        }
+        if (liveKeyOf(provider, key.id) !== undefined) {
+          commitQuotaSnapshot(`${provider}\u0000${key.id}`, payload)
+        }
         // 按 id 写回活对象:探测期间定时同步可能已替换 state.providers。
         settleKeyHealth(state.providers, provider, key.id, payload, Date.now())
       }
@@ -916,19 +1091,23 @@ export function apply(ctx, config) {
    *
    * @returns 会话是否已经换到别的密钥(调用方才允许返回 retry)。
    */
-  async function rotateForFailure(provider, keyId, action) {
-    if (disposed) return false
-    return withSwitchLock(provider, async () => {
-      const target = await fallbackTarget(provider, keyId)
-      if (target === 'stale') return false
-      if (target === 'handled') return true
-      if (!settleFallbackVerdict(provider, keyId, action)) return false
-      await persist()
-      // 等锁期间别的请求可能已经把生效钥换走了:这次只需重发,别再跳一把。
-      if (recordOf(provider)?.activeKeyId !== keyId) return true
-      // 请求路径上不探测未知候选:失败已经说明要换,探测只会加延迟。
-      // 这里已经在锁内,必须调不加锁的版本,否则自己把自己锁死。
-      return rotateToNextUnlocked(provider, { probeUnknown: false })
+  function rotateForFailure(provider, keyId, action) {
+    // 失败换钥会写凭据和状态,必须与恢复/移除等 API 变更串行,避免把旧池
+    // 密钥写回刚恢复的原始引用。
+    return enqueueMutation(async () => {
+      if (disposed) return false
+      return withSwitchLock(provider, async () => {
+        const target = await fallbackTarget(provider, keyId)
+        if (target === 'stale') return false
+        if (target === 'handled') return true
+        if (!settleFallbackVerdict(provider, keyId, action)) return false
+        await persist()
+        // 等锁期间别的请求可能已经把生效钥换走了:这次只需重发,别再跳一把。
+        if (recordOf(provider)?.activeKeyId !== keyId) return true
+        // 请求路径上不探测未知候选:失败已经说明要换,探测只会加延迟。
+        // 这里已经在锁内,必须调不加锁的版本,否则自己把自己锁死。
+        return rotateToNextUnlocked(provider, { probeUnknown: false })
+      })
     })
   }
 
@@ -985,8 +1164,10 @@ export function apply(ctx, config) {
       cooldownLevel: 0,
       cooldownReason: '',
     })
-    // 新密钥插公平调度队列的队首:下一次调度立即探测它。
-    state.probeQueue.unshift({ provider: liveRecord.provider, keyId: newId })
+    // 新密钥只插入所属供应商队列的队首,不影响其它供应商的进度。
+    const providerQueue = state.probeQueues[liveRecord.provider]
+    if (Array.isArray(providerQueue)) providerQueue.unshift(newId)
+    else state.probeQueues[liveRecord.provider] = [newId, ...restoreProbeQueue([], liveRecord).filter(id => id !== newId)]
     return null
   }
 
@@ -1003,7 +1184,7 @@ export function apply(ctx, config) {
       // 凭据已删,池子里却留着这把指向空凭据的密钥。
       const liveRecord = recordOf(record.provider) ?? record
       liveRecord.keys = liveRecord.keys.filter(key => !createdRefs.includes(key.ref))
-      state.probeQueue = pruneProbeQueue(state.probeQueue, state.providers)
+      pruneProviderProbeQueue(record.provider, liveRecord)
       throw error
     }
   }
@@ -1085,7 +1266,7 @@ export function apply(ctx, config) {
     } catch {
       // 凭据清不掉不阻塞删除:状态文件已不含该引用,残留值无害。
     }
-    state.probeQueue = pruneProbeQueue(state.probeQueue, state.providers)
+    pruneProviderProbeQueue(provider, liveRecord)
     await persist()
     await persistQuota()
     return view(provider)
@@ -1094,23 +1275,33 @@ export function apply(ctx, config) {
   /** 取消纳管:只移除池数据与插件凭据,原始引用与现值不动。 */
   async function removeProvider(provider) {
     const record = requireRecord(provider)
-    for (const key of record.keys) {
-      // 余额快照一并清掉(审查 P2-1)。
-      quotaStore.delete(`${provider}\u0000${key.id}`)
-      try {
-        await ctx.credentials.unset(key.ref)
-      } catch {
-        // 同 deleteKey:残留凭据无害。
+    // 先取消该供应商的探测资格:随后删除凭据与状态期间到达的迟到响应必须丢弃。
+    retiringProviders.add(provider)
+    cancelProbeWorker(probeWorkers.get(provider))
+    try {
+      for (const key of record.keys) {
+        // 余额快照一并清掉(审查 P2-1)。
+        quotaStore.delete(`${provider}\u0000${key.id}`)
+        try {
+          await ctx.credentials.unset(key.ref)
+        } catch {
+          // 同 deleteKey:残留凭据无害。
+        }
       }
+      delete state.providers[provider]
+      delete state.probeQueues[provider]
+      await persist()
+      await persistQuota()
+      // 目录标记只在内存里(不落盘),改完不必再写一次状态文件。
+      const found = directory.get(provider)
+      if (found !== undefined) found.managed = false
+      return view()
+    } finally {
+      // 清理凭据的 await 期间旧工作器可能已退出;解除退役标记后按最终状态对账,
+      // 此时供应商已删除,不会再把它拉起。
+      retiringProviders.delete(provider)
+      reconcileProbeWorkers()
     }
-    delete state.providers[provider]
-    state.probeQueue = pruneProbeQueue(state.probeQueue, state.providers)
-    await persist()
-    await persistQuota()
-    // 目录标记只在内存里(不落盘),改完不必再写一次状态文件。
-    const found = directory.get(provider)
-    if (found !== undefined) found.managed = false
-    return view()
   }
 
   /** 全量视图:纳管供应商 + 未纳管的可纳管目录。 */
@@ -1156,6 +1347,13 @@ export function apply(ctx, config) {
     const previousSnapshot = quotaStore.get(cacheKey)
     if (force) quotaStore.delete(cacheKey)
     const payload = await probeKey(ctx, record, key, profileOf(provider), quotaStore, quotaInflight, force === true)
+    // 探测期间密钥可能已被删除:迟到响应不得把快照重新写回已不存在的条目。
+    if (liveKeyOf(provider, keyId) === undefined) {
+      quotaStore.delete(cacheKey)
+      await persistQuotaIfChanged(cacheKey, previousSnapshot)
+      return { ok: true, payload }
+    }
+    commitQuotaSnapshot(cacheKey, payload)
     // 手动探测也要落定健康状态:否则徽标(来自状态文件)与圆环(来自本次探测)
     // 会各说各话——圆环已经报"密钥无效",徽标还挂着"有效"。
     const settled = settleKeyHealth(state.providers, provider, key.id, payload, Date.now())
@@ -1196,6 +1394,8 @@ export function apply(ctx, config) {
       throw new Error('当前环境不支持配置写入')
     }
     await configEditor.edit(entry, current => ({ ...current, ...patch }))
+    // 探测开关是热生效配置:写完立即对账,不等下一次每秒巡检。
+    reconcileProbeWorkers()
     return readConfig()
   }
 
@@ -1232,6 +1432,16 @@ export function apply(ctx, config) {
   async function syncProvidersFromDisk() {
     const fresh = normalizeState(await readStateFile(statePath))
     state.providers = mergeRuntimeState(state.providers, fresh.providers)
+    // 保留内存里已有的队列数组身份:在途工作器据此识别自己的代次;
+    // 磁盘同步新带入的供应商则补一份自己的初始队列。
+    const nextQueues = {}
+    for (const record of Object.values(state.providers)) {
+      const provider = record.provider
+      nextQueues[provider] = Array.isArray(state.probeQueues[provider])
+        ? state.probeQueues[provider]
+        : restoreProbeQueue([], record)
+    }
+    state.probeQueues = nextQueues
   }
 
   /** 动作分派;所有变更动作串行执行。 */
@@ -1385,7 +1595,8 @@ export function apply(ctx, config) {
             }
           }
           if (diskRotation.mode === 'calls' && shouldRotateCalls(diskRotation, (record?.requestCount ?? 0))) {
-            await rotateToNext(rotationProvider)
+            // 不绕过 API 变更队列:恢复备份进行中时等它落定,再按恢复后的池轮换。
+            await enqueueMutation(() => rotateToNext(rotationProvider))
           }
         } catch (error) {
           ctx.logger.warn(`按次数自动轮换失败: ${error?.message ?? error}`)
@@ -1454,7 +1665,8 @@ export function apply(ctx, config) {
   // 定时轮换:每 60 秒先以磁盘同步配置(陈旧实例自愈),再检查 interval 到点。
   ctx.effect(() => {
     const timer = setInterval(() => {
-      void (async () => {
+      void enqueueMutation(async () => {
+        if (disposed) return
         try {
           await syncProvidersFromDisk()
         } catch {
@@ -1464,12 +1676,16 @@ export function apply(ctx, config) {
         for (const record of Object.values(state.providers)) {
           const rotation = normalizeRotation(record.rotation)
           if (shouldRotateInterval(rotation, record.lastRotatedAt ?? 0, now)) {
-            void rotateToNext(record.provider).catch((error) => {
+            try {
+              await rotateToNext(record.provider)
+            } catch (error) {
               ctx.logger.warn(`定时轮换失败(${record.provider}): ${error?.message ?? error}`)
-            })
+            }
           }
         }
-      })()
+      }).catch((error) => {
+        ctx.logger.warn(`定时轮换检查失败: ${error?.message ?? error}`)
+      })
     }, 60_000)
     return () => { clearInterval(timer) }
   }, 'dsh-key-managment: 定时轮换检查')
@@ -1624,67 +1840,117 @@ export function apply(ctx, config) {
     // 恢复前先以磁盘为准:计划基于最新状态生成,孤儿引用才清得干净。
     await syncProvidersFromDisk()
     const plan = planRestore(snapshot, state.providers, provider => newPoolRef(provider))
+    // 新池引用由本次恢复独占,失败时可安全 unset;原始引用可能早已保存着
+    // 正在服务的密钥,只能恢复旧值,绝不能在回滚时删除。
+    const restoredPoolRefs = new Set()
+    for (const record of Object.values(plan.providers)) {
+      for (const key of record.keys) restoredPoolRefs.add(key.ref)
+    }
+    const originalRefsToWrite = new Set(
+      plan.refsToSet.filter(entry => !restoredPoolRefs.has(entry.ref)).map(entry => entry.ref),
+    )
+    const previousOriginalValues = new Map()
+    for (const ref of originalRefsToWrite) {
+      try {
+        previousOriginalValues.set(ref, hitValue(await ctx.credentials.resolve(ref)))
+      } catch (error) {
+        throw new Error(`无法读取原凭据以便失败回滚: ${error?.message ?? error}`)
+      }
+    }
     // 先写后清:写失败时本地池还是旧值,不会出现"引用清了值没写上"的半态。
     // 补偿:写入中途失败时,已写入的新引用会成为状态文件里没有的孤儿明文,
     // 必须尽力清理;persist 失败同理(状态未落盘,新引用同样是孤儿)。
-    const appliedRefs = []
+    const appliedPoolRefs = []
+    const appliedOriginalRefs = []
     const previousProviders = state.providers
-    const previousQueue = state.probeQueue
+    const previousQueues = state.probeQueues
+    // 恢复会整体替换密钥池:先递增代次并暂停对账,再取消旧工作器。
+    // 否则旧工作器在凭据写入的 await 期间退出时,会被自动对账重新拉起。
+    probeMaintenanceDepth += 1
+    probeEpoch += 1
+    for (const worker of probeWorkers.values()) cancelProbeWorker(worker)
+    // 在途表按 provider+keyId 去重,而恢复会保留备份里的 keyId;必须废弃旧
+    // 凭据对应的 Promise,否则恢复后的手动刷新会搭上旧请求的结果。
+    quotaInflight.clear()
     try {
-      for (const entry of plan.refsToSet) {
-        await ctx.credentials.set(entry.ref, entry.value)
-        appliedRefs.push(entry.ref)
+      try {
+        for (const entry of plan.refsToSet) {
+          await ctx.credentials.set(entry.ref, entry.value)
+          if (restoredPoolRefs.has(entry.ref)) {
+            if (!appliedPoolRefs.includes(entry.ref)) appliedPoolRefs.push(entry.ref)
+          } else if (!appliedOriginalRefs.includes(entry.ref)) {
+            appliedOriginalRefs.push(entry.ref)
+          }
+        }
+        // 按调用次数轮换的进度取较大值:恢复不应把本进程已累计的调用计数
+        // 倒退回备份时刻,否则"按次数轮换"会重新数一遍(与 syncProvidersFromDisk
+        // 保留内存较大值的口径一致)。
+        for (const [provider, record] of Object.entries(plan.providers)) {
+          const live = previousProviders[provider]
+          if (live !== undefined && typeof live.requestCount === 'number'
+            && live.requestCount > record.requestCount) {
+            record.requestCount = live.requestCount
+          }
+        }
+        state.providers = plan.providers
+        // 恢复的是另一份密钥池:旧队列的 keyId 已无意义,每个供应商按恢复后的池重建。
+        const restoredQueues = {}
+        for (const record of Object.values(plan.providers)) {
+          restoredQueues[record.provider] = restoreProbeQueue([], record)
+        }
+        state.probeQueues = restoredQueues
+        await persist()
+      } catch (error) {
+        // persist 失败时内存态必须一并回滚:只回滚凭据会留下"内存=恢复后、
+        // 磁盘=恢复前"的混合态,后续 syncProvidersFromDisk 的并集合并会把
+        // 两边记录混在一起。原始引用恢复旧值,只有本次新建的池引用才清理。
+        state.providers = previousProviders
+        state.probeQueues = previousQueues
+        for (const ref of appliedOriginalRefs) {
+          const previousValue = previousOriginalValues.get(ref)
+          try {
+            if (previousValue === undefined) await ctx.credentials.unset(ref)
+            else await ctx.credentials.set(ref, previousValue)
+          } catch (rollbackError) {
+            ctx.logger.warn(`恢复失败后回滚原凭据 ${ref} 未成功: ${rollbackError?.message ?? rollbackError}`)
+          }
+        }
+        for (const ref of appliedPoolRefs) {
+          try { await ctx.credentials.unset(ref) } catch { /* 尽力清理 */ }
+        }
+        throw error
       }
-      // 按调用次数轮换的进度取较大值:恢复不应把本进程已累计的调用计数
-      // 倒退回备份时刻,否则"按次数轮换"会重新数一遍(与 syncProvidersFromDisk
-      // 保留内存较大值的口径一致)。
-      for (const [provider, record] of Object.entries(plan.providers)) {
-        const live = previousProviders[provider]
-        if (live !== undefined && typeof live.requestCount === 'number'
-          && live.requestCount > record.requestCount) {
-          record.requestCount = live.requestCount
+      // 落盘成功后才清旧池引用:清到一半出错也不影响已持久化的新状态,
+      // 残留的旧引用(明文孤儿)与原注释口径一致,无害。
+      for (const ref of plan.refsToUnset) {
+        try {
+          await ctx.credentials.unset(ref)
+        } catch {
+          // 与 deleteKey 同理:状态文件已不含该引用,残留凭据无害。
         }
       }
-      state.providers = plan.providers
-      // 恢复的是另一份密钥池:旧队列的 keyId 已无意义,按恢复后的池重新排。
-      state.probeQueue = restoreProbeQueue([], state.providers)
-      await persist()
-    } catch (error) {
-      // persist 失败时内存态必须一并回滚:只回滚凭据会留下"内存=恢复后、
-      // 磁盘=恢复前"的混合态,后续 syncProvidersFromDisk 的并集合并会把
-      // 两边记录混在一起,旧记录引用的池凭据还已被清掉,指向空值。
-      state.providers = previousProviders
-      state.probeQueue = previousQueue
-      for (const ref of appliedRefs) {
-        try { await ctx.credentials.unset(ref) } catch { /* 尽力清理 */ }
+      // 恢复整体替换了所有供应商的密钥池:即使 keyId 与旧池相同,凭据值也
+      // 可能已经不同,旧余额快照一律作废并落盘;随后由新一代工作器重新探测。
+      if (quotaStore.size > 0) {
+        quotaStore.clear()
+        await persistQuota()
       }
-      throw error
-    }
-    // 落盘成功后才清旧池引用:清到一半出错也不影响已持久化的新状态,
-    // 残留的旧引用(明文孤儿)与原注释口径一致,无害。
-    for (const ref of plan.refsToUnset) {
-      try {
-        await ctx.credentials.unset(ref)
-      } catch {
-        // 与 deleteKey 同理:状态文件已不含该引用,残留凭据无害。
+      for (const warning of plan.warnings) ctx.logger.warn(`恢复备份: ${warning}`)
+      // 恢复只替换了 state.providers,内存目录里的 managed 还是恢复前的旧值:
+      // 徽标读新状态显示"已纳入管理",可纳管列表却按旧标记把同一批供应商
+      // 再列一遍,两处自相矛盾。这里按新状态重算,再下发视图。
+      for (const entry of directory.values()) {
+        entry.managed = recordOf(entry.provider) !== undefined
       }
+      ctx.logger.info(`已从备份 ${parsed.name} 恢复 ${Object.keys(plan.providers).length} 个供应商的密钥池`)
+      // view 是 async 函数:必须 await 后展开,否则得到空对象(同 runBackup)。
+      return { ok: true, restored: Object.keys(plan.providers).length, warnings: plan.warnings, ...(await view()) }
+    } finally {
+      // 无论成功还是回滚,都等最终状态就位后再恢复对账。旧代次工作器若仍在
+      // 途,map 中仍保留其取消记录,新工作器会等它退出后再启动。
+      probeMaintenanceDepth -= 1
+      reconcileProbeWorkers()
     }
-    // 清理被移除供应商的余额快照:quotaStore 不清理的话,view 会把已不存在
-    // 供应商的 quota 原样下发给界面。
-    const livePrefixes = new Set(Object.keys(state.providers))
-    for (const cacheKey of [...quotaStore.keys()]) {
-      if (!livePrefixes.has(cacheKey.split('\u0000')[0])) quotaStore.delete(cacheKey)
-    }
-    for (const warning of plan.warnings) ctx.logger.warn(`恢复备份: ${warning}`)
-    // 恢复只替换了 state.providers,内存目录里的 managed 还是恢复前的旧值:
-    // 徽标读新状态显示"已纳入管理",可纳管列表却按旧标记把同一批供应商
-    // 再列一遍,两处自相矛盾。这里按新状态重算,再下发视图。
-    for (const entry of directory.values()) {
-      entry.managed = recordOf(entry.provider) !== undefined
-    }
-    ctx.logger.info(`已从备份 ${parsed.name} 恢复 ${Object.keys(plan.providers).length} 个供应商的密钥池`)
-    // view 是 async 函数:必须 await 后展开,否则得到空对象(同 runBackup)。
-    return { ok: true, restored: Object.keys(plan.providers).length, warnings: plan.warnings, ...(await view()) }
   }
 
   // 定时备份:每分钟检查一次,距上次触发满配置间隔即备份一次。
@@ -1706,9 +1972,7 @@ export function apply(ctx, config) {
         // 失败只回退约 1 分钟:下次 tick 即重试;持续失败(如配置错误)时
         // 每次尝试都会重新排到一分钟后,不会形成无间隔风暴。
         const scheduledAt = lastBackupAt
-        return mutationTail
-          .catch(() => {})
-          .then(() => runBackup())
+        return enqueueMutation(() => runBackup())
           .catch((error) => {
             lastBackupAt = Math.min(scheduledAt + intervalMin * 60_000, Date.now() - intervalMin * 60_000 + 60_000)
             backupStatus = {

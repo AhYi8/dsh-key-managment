@@ -14,6 +14,7 @@ import {
   newProviderRecord,
   nextAlias,
   normalizeState,
+  normalizeProbeQueues,
   parseAction,
   buildProbeQueue,
   pickProbeTarget,
@@ -265,7 +266,7 @@ test('normalizeState 修复残缺状态文件', () => {
   assert.equal(good.keys[1].createdAt, 0)
 })
 
-test('normalizeState 恢复持久化的探测队列并补齐缺失密钥', () => {
+test('normalizeState 将旧共享队列按供应商拆分迁移,并补齐各家缺失密钥', () => {
   const providers = {
     alpha: { keyRef: 'ALPHA_API_KEY', keys: [{ id: 'a1', ref: 'A_1' }, { id: 'a2', ref: 'A_2' }] },
     beta: { keyRef: 'BETA_API_KEY', keys: [{ id: 'b1', ref: 'B_1' }] },
@@ -281,36 +282,54 @@ test('normalizeState 恢复持久化的探测队列并补齐缺失密钥', () =>
       null,
     ],
   }
-  const order = state => state.probeQueue.map(target => `${target.provider}/${target.keyId}`)
-
-  // 保存的顺序必须保留:重复项、已删除目标和非法条目被剔除,a1 是唯一缺失项,补到队尾。
-  assert.deepEqual(order(normalizeState(saved)), ['beta/b1', 'alpha/a2', 'alpha/a1'])
-  // 老状态文件没有队列:回退为供应商、密钥的存储顺序。
-  assert.deepEqual(order(normalizeState({ providers })), ['alpha/a1', 'alpha/a2', 'beta/b1'])
+  const state = normalizeState(saved)
+  // 旧共享队列按供应商分组:各家内部相对顺序保留,重复项、已删除目标与
+  // 不存在供应商被剔除,a1 是 alpha 唯一缺失项,补到 alpha 队尾。
+  assert.deepEqual(state.probeQueues, {
+    alpha: ['a2', 'a1'],
+    beta: ['b1'],
+  })
+  assert.equal('probeQueue' in state, false)
+  // 老状态文件没有队列:每家回退为各自的密钥存储顺序。
+  assert.deepEqual(normalizeState({ providers }).probeQueues, {
+    alpha: ['a1', 'a2'],
+    beta: ['b1'],
+  })
   // 队列字段形状损坏同样不能阻塞启动。
-  assert.deepEqual(order(normalizeState({ providers, probeQueue: 'broken' })), ['alpha/a1', 'alpha/a2', 'beta/b1'])
+  assert.deepEqual(normalizeState({ providers, probeQueue: 'broken' }).probeQueues, {
+    alpha: ['a1', 'a2'],
+    beta: ['b1'],
+  })
 })
 
-test('pruneProbeQueue 只清理失效目标,恢复时每个目标只保留一次', () => {
+test('normalizeProbeQueues 新结构优先,局部缺项只补到对应供应商队尾', () => {
   const providers = {
-    alpha: { provider: 'alpha', keyRef: 'ALPHA_API_KEY', keys: [{ id: 'a1', ref: 'A_1' }, { id: 'a2', ref: 'A_2' }] },
+    alpha: { provider: 'alpha', keys: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }] },
+    beta: { provider: 'beta', keys: [{ id: 'b1' }, { id: 'b2' }] },
   }
-  const dirty = [
-    { provider: 'alpha', keyId: 'a2' },
-    { provider: 'alpha', keyId: 'gone' },
-    { provider: 'alpha', keyId: 'a1' },
-    { provider: 'alpha', keyId: 'a2' },
-  ]
+  const queues = normalizeProbeQueues(
+    { alpha: ['a2', 'gone', 'a2'], beta: 'broken', ghost: ['x'] },
+    // 新结构存在时旧共享队列必须被忽略,不能把 a1 重新移到前面。
+    [{ provider: 'alpha', keyId: 'a1' }, { provider: 'beta', keyId: 'b2' }],
+    providers,
+  )
+  assert.deepEqual(queues, {
+    alpha: ['a2', 'a1', 'a3'],
+    beta: ['b1', 'b2'],
+  })
+  assert.deepEqual(normalizeProbeQueues(null, null, null), {})
+})
+
+test('pruneProbeQueue 与 restoreProbeQueue 只操作单个供应商的队列', () => {
+  const alpha = { provider: 'alpha', keys: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }] }
+  const dirty = ['a2', 'gone', { keyId: 'a1' }, 'a2', 42, null]
 
   // 删除密钥的路径不能把不在队列里的在途密钥补回来。
-  assert.deepEqual(pruneProbeQueue(dirty, providers), [
-    { provider: 'alpha', keyId: 'a2' },
-    { provider: 'alpha', keyId: 'a1' },
-  ])
-  assert.deepEqual(restoreProbeQueue(dirty, providers), [
-    { provider: 'alpha', keyId: 'a2' },
-    { provider: 'alpha', keyId: 'a1' },
-  ])
+  assert.deepEqual(pruneProbeQueue(dirty, alpha), ['a2', 'a1'])
+  // 恢复时保留原顺序并去重,缺失的 a3 补到队尾。
+  assert.deepEqual(restoreProbeQueue(dirty, alpha), ['a2', 'a1', 'a3'])
+  assert.deepEqual(pruneProbeQueue('broken', alpha), [])
+  assert.deepEqual(restoreProbeQueue(undefined, null), [])
 })
 
 test('parseBatchEntries 逐行解析,支持「名称|密钥」与注释行', async () => {
@@ -506,89 +525,70 @@ test('validateProbeConfig 按区间与步长校验探测配置', () => {
   assert.notEqual(validateProbeConfig(null), null)
 })
 
-test('buildProbeQueue 按供应商顺序展开为待探列表', () => {
-  const providers = {
-    alpha: { provider: 'alpha', keys: [{ id: 'a1' }, { id: 'a2' }] },
-    beta: { provider: 'beta', keys: [{ id: 'b1' }] },
-  }
-  assert.deepEqual(buildProbeQueue(providers), [
-    { provider: 'alpha', keyId: 'a1' },
-    { provider: 'alpha', keyId: 'a2' },
-    { provider: 'beta', keyId: 'b1' },
-  ])
+test('buildProbeQueue 只生成一个供应商自己的待探列表', () => {
+  const alpha = { provider: 'alpha', keys: [{ id: 'a1' }, { id: 'a2' }, null] }
+  const beta = { provider: 'beta', keys: [{ id: 'b1' }] }
+  assert.deepEqual(buildProbeQueue(alpha), ['a1', 'a2'])
+  assert.deepEqual(buildProbeQueue(beta), ['b1'])
   // 空态与坏形态不炸。
   assert.deepEqual(buildProbeQueue(undefined), [])
-  assert.deepEqual(buildProbeQueue({ bad: null, worse: { keys: 'x' } }), [])
+  assert.deepEqual(buildProbeQueue({ keys: 'x' }), [])
 })
 
-test('pickProbeTarget 选队首可选目标,回队尾形成公平循环', () => {
+test('pickProbeTarget 在单供应商队列内选队首可选目标,回队尾形成循环', () => {
   const now = 1_000
-  const providers = {
-    alpha: {
-      provider: 'alpha',
-      keys: [
-        { id: 'a1', health: 'ok', cooldownUntil: 0 },
-        { id: 'a2', health: 'invalid', cooldownUntil: 0 },
-        { id: 'a3', health: 'limited', cooldownUntil: now + 60_000 },
-      ],
-    },
+  const alpha = {
+    provider: 'alpha',
+    keys: [
+      { id: 'a1', health: 'ok', cooldownUntil: 0 },
+      { id: 'a2', health: 'invalid', cooldownUntil: 0 },
+      { id: 'a3', health: 'limited', cooldownUntil: now + 60_000 },
+    ],
   }
-  const queue = buildProbeQueue(providers)
+  const queue = buildProbeQueue(alpha)
   // a1 可选被选中;a2(invalid)与 a3(冷却中)被移到队尾跳过。
-  const first = pickProbeTarget(queue, providers, now)
-  assert.deepEqual(first, { target: { provider: 'alpha', keyId: 'a1' } })
+  const first = pickProbeTarget(queue, alpha, now)
+  assert.deepEqual(first, { target: 'a1' })
   // 队列里只剩被移到队尾的 a2/a3:再选还是 exhausted,但它们仍在队列里
   // (冷却到期后即可参选)。
-  const second = pickProbeTarget(queue, providers, now)
+  const second = pickProbeTarget(queue, alpha, now)
   assert.equal(second.exhausted, true)
   assert.equal(queue.length, 2)
-  assert.deepEqual(queue, [
-    { provider: 'alpha', keyId: 'a2' },
-    { provider: 'alpha', keyId: 'a3' },
-  ])
+  assert.deepEqual(queue, ['a2', 'a3'])
   // 冷却到期:a3 恢复参选并被选中(a2 是 invalid,永久跳过但仍留在队尾)。
-  const third = pickProbeTarget(queue, providers, now + 120_000)
-  assert.deepEqual(third.target, { provider: 'alpha', keyId: 'a3' })
-  assert.deepEqual(queue, [{ provider: 'alpha', keyId: 'a2' }])
+  const third = pickProbeTarget(queue, alpha, now + 120_000)
+  assert.deepEqual(third.target, 'a3')
+  assert.deepEqual(queue, ['a2'])
 })
 
-test('pickProbeTarget 剔除已删除的密钥与供应商', () => {
+test('pickProbeTarget 剔除已删除密钥,不返回供应商信息', () => {
   const now = 1_000
-  const providers = {
-    alpha: { provider: 'alpha', keys: [{ id: 'a1', health: 'ok', cooldownUntil: 0 }] },
-  }
-  const queue = [
-    { provider: 'alpha', keyId: 'gone' },
-    { provider: 'removed', keyId: 'r1' },
-    { provider: 'alpha', keyId: 'a1' },
-  ]
-  const picked = pickProbeTarget(queue, providers, now)
-  assert.deepEqual(picked.target, { provider: 'alpha', keyId: 'a1' })
+  const alpha = { provider: 'alpha', keys: [{ id: 'a1', health: 'ok', cooldownUntil: 0 }] }
+  const queue = ['gone', { keyId: 'also-gone' }, 'a1']
+  const picked = pickProbeTarget(queue, alpha, now)
+  assert.deepEqual(picked.target, 'a1')
   // 不存在的目标已被剔除,不回队。
   assert.equal(queue.length, 0)
 })
 
-test('pickProbeTarget 空队列返回 exhausted', () => {
-  assert.deepEqual(pickProbeTarget([], {}, 0), { exhausted: true })
-  assert.deepEqual(pickProbeTarget(undefined, {}, 0), { exhausted: true })
+test('pickProbeTarget 空队列或缺失记录返回 exhausted', () => {
+  const alpha = { provider: 'alpha', keys: [{ id: 'a1' }] }
+  assert.deepEqual(pickProbeTarget([], alpha, 0), { exhausted: true })
+  assert.deepEqual(pickProbeTarget(undefined, alpha, 0), { exhausted: true })
+  assert.deepEqual(pickProbeTarget(['a1'], undefined, 0), { exhausted: true })
 })
 
-test('requeueProbe 探测完成后回队尾,目标已删除时不回队', () => {
-  const providers = {
-    alpha: { provider: 'alpha', keys: [{ id: 'a1' }, { id: 'a2' }] },
-  }
-  const queue = [{ provider: 'alpha', keyId: 'a2' }]
-  requeueProbe(queue, providers, { provider: 'alpha', keyId: 'a1' })
-  assert.deepEqual(queue, [
-    { provider: 'alpha', keyId: 'a2' },
-    { provider: 'alpha', keyId: 'a1' },
-  ])
+test('requeueProbe 探测完成后回本供应商队尾,已删除或重复项不回队', () => {
+  const alpha = { provider: 'alpha', keys: [{ id: 'a1' }, { id: 'a2' }] }
+  const queue = ['a2']
+  requeueProbe(queue, alpha, 'a1')
+  assert.deepEqual(queue, ['a2', 'a1'])
   // 目标已被删除:不回队,避免幽灵目标无限循环探测。
-  requeueProbe(queue, providers, { provider: 'alpha', keyId: 'gone' })
-  requeueProbe(queue, providers, { provider: 'removed', keyId: 'a1' })
+  requeueProbe(queue, alpha, 'gone')
+  requeueProbe(queue, undefined, 'a1')
   assert.equal(queue.length, 2)
   // 恢复路径可能已经把目标放回队列:重复回队会让同一把连探两次。
-  requeueProbe(queue, providers, { provider: 'alpha', keyId: 'a1' })
+  requeueProbe(queue, alpha, 'a1')
   assert.equal(queue.length, 2)
 })
 
@@ -1141,17 +1141,17 @@ test('settleKeyHealth:余额不足结论写入 cooldownReason,恢复 ok 后清�
 
 test('pickProbeTarget:渠道开关开启时余额不足冷却中的密钥仍参与探测调度', () => {
   const now = 1_000_000
-  const providers = { deepseek: { provider: 'deepseek', keys: [{ id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: BALANCE_COOLDOWN_REASON }] } }
+  const deepseek = { provider: 'deepseek', keys: [{ id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: BALANCE_COOLDOWN_REASON }] }
   // 余额型渠道默认开(deepseek 解析到 deepseek-balance):30 天冷却的唯一
   // 恢复通道就是"下一轮探测判 ok",沉在队列里等冷却到期等于冻结 30 天。
   const adapterIdOf = () => 'deepseek-balance'
-  const queue = [{ provider: 'deepseek', keyId: 'k1' }]
+  const queue = ['k1']
   assert.deepEqual(
-    pickProbeTarget(queue, providers, now, adapterIdOf).target,
-    { provider: 'deepseek', keyId: 'k1' })
+    pickProbeTarget(queue, deepseek, now, adapterIdOf).target,
+    'k1')
   // 但轮换绝不放行:不能主动切到已判没钱的密钥。
-  assert.equal(isSelectable(providers.deepseek.keys[0], now), false)
-  assert.equal(pickNextKeyId({ keys: providers.deepseek.keys, cursor: 0 }, now), undefined)
+  assert.equal(isSelectable(deepseek.keys[0], now), false)
+  assert.equal(pickNextKeyId({ keys: deepseek.keys, cursor: 0 }, now), undefined)
 })
 
 test('pickProbeTarget:渠道开关关闭时限流密钥完全不参与探测调度', () => {
@@ -1159,27 +1159,27 @@ test('pickProbeTarget:渠道开关关闭时限流密钥完全不参与探测调�
   const keys = [{ id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: BALANCE_COOLDOWN_REASON }]
   // 显式关闭优先于适配器默认:余额型渠道也一样被挡——放行权威是开关,
   // 不是密钥上的 cooldownReason 标记。
-  const providers = { deepseek: { provider: 'deepseek', probeWhileLimited: false, keys } }
+  const disabled = { provider: 'deepseek', probeWhileLimited: false, keys }
   const adapterIdOf = () => 'deepseek-balance'
-  const queue = [{ provider: 'deepseek', keyId: 'k1' }]
-  assert.ok(pickProbeTarget(queue, providers, now, adapterIdOf).exhausted)
+  const queue = ['k1']
+  assert.ok(pickProbeTarget(queue, disabled, now, adapterIdOf).exhausted)
   // 关闭只是"不探",不是"剔除":目标必须留在队列里,否则下一轮再也轮不到。
-  assert.deepEqual(queue, [{ provider: 'deepseek', keyId: 'k1' }])
+  assert.deepEqual(queue, ['k1'])
   // 显式开启优先于适配器默认:非余额渠道也能开。
-  const on = { p1: { provider: 'p1', probeWhileLimited: true, keys: [{ id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: '' }] } }
+  const enabled = { provider: 'p1', probeWhileLimited: true, keys: [{ id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: '' }] }
   assert.deepEqual(
-    pickProbeTarget([{ provider: 'p1', keyId: 'k1' }], on, now, () => 'zhipu-coding-plan').target,
-    { provider: 'p1', keyId: 'k1' })
+    pickProbeTarget(['k1'], enabled, now, () => 'zhipu-coding-plan').target,
+    'k1')
 })
 
 test('pickProbeTarget:非余额型渠道默认不参与探测调度', () => {
   const now = 1_000_000
-  const providers = { p1: { provider: 'p1', keys: [
+  const p1 = { provider: 'p1', keys: [
     // 429 指数退避 / 无套餐 / 调用兜底欠费:探测它们只会继续吃 429,
     // 把退避越拉越长,默认必须继续跳过。
     { id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: '' },
-  ] } }
-  assert.ok(pickProbeTarget([{ provider: 'p1', keyId: 'k1' }], providers, now, () => 'zhipu-coding-plan').exhausted)
+  ] }
+  assert.ok(pickProbeTarget(['k1'], p1, now, () => 'zhipu-coding-plan').exhausted)
 })
 
 test('isProbeEligible 由渠道开关决定,不看 cooldownReason', () => {
@@ -1325,16 +1325,16 @@ test('settleKeyHealth:连续余额不足第二次不再判定为变更', () => {
 
 test('pickProbeTarget:不可探密钥移队尾,不阻塞后续可探目标', () => {
   const now = 1_000_000
-  const providers = { p1: { provider: 'p1', keys: [
+  const p1 = { provider: 'p1', keys: [
     // k1:退避冷却中不可探;k2:可探。队列顺序 k1 → k2。
     { id: 'k1', ref: 'R1', health: 'limited', cooldownUntil: now + 1000, cooldownReason: '' },
     { id: 'k2', ref: 'R2', health: 'ok' },
-  ] } }
-  const queue = [{ provider: 'p1', keyId: 'k1' }, { provider: 'p1', keyId: 'k2' }]
-  const picked = pickProbeTarget(queue, providers, now)
+  ] }
+  const queue = ['k1', 'k2']
+  const picked = pickProbeTarget(queue, p1, now)
   // 跳过 k1 选中 k2;k1 被移到队尾,k2 已出队(返回目标)。
-  assert.deepEqual(picked.target, { provider: 'p1', keyId: 'k2' })
-  assert.deepEqual(queue, [{ provider: 'p1', keyId: 'k1' }])
+  assert.deepEqual(picked.target, 'k2')
+  assert.deepEqual(queue, ['k1'])
 })
 
 test('normalizeState 保留 cooldownReason 且非法值回落为空', () => {

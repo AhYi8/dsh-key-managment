@@ -187,10 +187,10 @@ export function normalizeState(raw) {
     version: STATE_VERSION,
     providers: {},
     /**
-     * 后台探测队列:与密钥池一起持久化,重启后从这里接着探。
-     * 这里先按当前池规范化,旧文件没有该字段时回退为初始顺序。
+     * 各供应商独立的后台探测队列:与密钥池一起持久化,重启后各自接着探。
+     * 这里按当前池规范化;旧版共享队列由 normalizeProbeQueues 分组迁移。
      */
-    probeQueue: [],
+    probeQueues: {},
   }
   if (raw === null || typeof raw !== 'object') return state
   const providers = raw.providers
@@ -230,7 +230,7 @@ export function normalizeState(raw) {
       }
     }
   }
-  state.probeQueue = restoreProbeQueue(raw.probeQueue, state.providers)
+  state.probeQueues = normalizeProbeQueues(raw.probeQueues, raw.probeQueue, state.providers)
   return state
 }
 
@@ -556,9 +556,8 @@ export function healthFromQuota(payload, prev, prevLevel, now, prevCooldown = 0,
 /**
  * 用一次探测结论落定某把密钥的健康状态,写回"当前内存态"里的那把密钥。
  *
- * 后台探测一轮要串行扫全部供应商,单是 minimax-cn 的 50 把密钥 × 5 秒
- * 组内间隔就要 4 分多钟。这期间"以磁盘为准"的定时同步会整体替换
- * state.providers,先前持有的 key 引用便成了孤儿——写进孤儿的结论
+ * 后台探测会在同一供应商多把密钥之间持续运行数分钟,这期间"以磁盘为准"
+ * 的定时同步会整体替换 state.providers,先前持有的 key 引用便成了孤儿——写进孤儿的结论
  * 不会进入下一次落盘,表现为"额度已用尽,状态却一直不变"。
  * 因此这里按 id 重新定位当前内存态里的那把密钥:判定用的前值也取自
  * 活对象(限流退避级别才能连续累加),结论也必然落在活对象上。
@@ -816,147 +815,170 @@ export function shouldRotateInterval(rotation, lastRotatedAt, now) {
 /* --------------------------- 后台探测调度 --------------------------- */
 
 /**
- * 公平调度探测队列:按已纳管供应商顺序展开为待探目标列表。
+ * 从一个供应商的密钥池生成初始探测队列。
  *
- * 仅用于首次生成或迁移:已有持久化队列时由 restoreProbeQueue 保留原顺序,
- * 只把当前池中缺失的密钥补到队尾。新纳管的密钥仍由宿主插到队首。
+ * 每个供应商各自维护顺序,不同供应商之间不再共用队列。
  *
- * @param providers 状态里的供应商集合(state.providers)
- * @returns {{provider: string, keyId: string}[]} 初始队列(队首在前)
+ * @param record 供应商纳管记录
+ * @returns {string[]} 该供应商的密钥 id 队列(队首在前)
  */
-export function buildProbeQueue(providers) {
+export function buildProbeQueue(record) {
   const queue = []
-  if (providers === null || typeof providers !== 'object') return queue
-  for (const record of Object.values(providers)) {
-    if (record === null || typeof record !== 'object' || !Array.isArray(record.keys)) continue
-    for (const key of record.keys) {
-      if (key === null || typeof key !== 'object' || typeof key.id !== 'string') continue
-      queue.push({ provider: record.provider, keyId: key.id })
-    }
+  if (record === null || typeof record !== 'object' || !Array.isArray(record.keys)) return queue
+  for (const key of record.keys) {
+    if (key === null || typeof key !== 'object' || typeof key.id !== 'string') continue
+    queue.push(key.id)
   }
   return queue
 }
 
 /**
- * 清理探测队列里的失效目标(原位顺序保留,不补入缺失密钥)。
+ * 清理某供应商探测队列里的失效项(保持原顺序,不补入缺失密钥)。
  *
- * 删除密钥或取消纳管时使用:此时可能正有密钥在探测途中,不在队列里;
- * 若在这里补入缺失密钥,探测完成后回队会产生重复目标。
+ * 删除密钥时使用:正在探测的密钥不在队列里,不能在这里补入,
+ * 否则探测完成回队时会产生重复项。兼容读取旧对象形态的队列项。
  *
- * @param queue 持久化或内存中的探测队列
- * @param providers 当前供应商集合
- * @returns {{provider: string, keyId: string}[]} 过滤后的新队列
+ * @param queue 持久化或内存中的单个供应商队列
+ * @param record 该供应商当前记录
+ * @returns {string[]} 过滤后的新队列
  */
-export function pruneProbeQueue(queue, providers) {
+export function pruneProbeQueue(queue, record) {
   const pruned = []
-  if (!Array.isArray(queue) || providers === null || typeof providers !== 'object') return pruned
+  if (!Array.isArray(queue) || record === null || typeof record !== 'object' || !Array.isArray(record.keys)) {
+    return pruned
+  }
+  const known = new Set(record.keys
+    .filter(key => key !== null && typeof key === 'object' && typeof key.id === 'string')
+    .map(key => key.id))
   const seen = new Set()
-  for (const target of queue) {
-    if (target === null || typeof target !== 'object') continue
-    const provider = target.provider
-    const keyId = target.keyId
-    if (typeof provider !== 'string' || typeof keyId !== 'string') continue
-    const record = providers[provider]
-    if (record === null || typeof record !== 'object' || !Array.isArray(record.keys)) continue
-    if (!record.keys.some(entry => entry?.id === keyId)) continue
-    const identity = `${provider}\u0000${keyId}`
-    if (seen.has(identity)) continue
-    seen.add(identity)
-    pruned.push({ provider, keyId })
+  for (const entry of queue) {
+    const keyId = typeof entry === 'string'
+      ? entry
+      : (entry !== null && typeof entry === 'object' && typeof entry.keyId === 'string' ? entry.keyId : null)
+    if (keyId === null || !known.has(keyId) || seen.has(keyId)) continue
+    seen.add(keyId)
+    pruned.push(keyId)
   }
   return pruned
 }
 
 /**
- * 恢复持久化探测队列:保留有效目标的原顺序,再把当前池里缺失的密钥补到队尾。
+ * 恢复单个供应商的探测队列:保留有效项的原顺序,再把当前池缺失的密钥补到队尾。
  *
- * 补到队尾而不是重置:旧版本状态、手工改档或备份恢复可能让队列缺少部分密钥,
- * 但已经探过的顺序仍应保留;补尾能保证不漏探,又不会把进度拉回起点。
- * 每把密钥最多出现一次。
+ * 补到尾而不是重置:旧版本状态或手工改档可能缺项,已有进度仍应保留;
+ * 补尾保证不漏探,又不会把进度拉回起点。每把密钥最多出现一次。
  *
- * @param saved 持久化队列;缺失或非法时视为空
- * @param providers 当前供应商集合
- * @returns {{provider: string, keyId: string}[]} 可继续调度的队列
+ * @param saved 持久化的该供应商队列;缺失或非法时视为空
+ * @param record 该供应商当前记录
+ * @returns {string[]} 可继续调度的队列
  */
-export function restoreProbeQueue(saved, providers) {
-  const queue = pruneProbeQueue(saved, providers)
-  const seen = new Set(queue.map(target => `${target.provider}\u0000${target.keyId}`))
-  for (const target of buildProbeQueue(providers)) {
-    const identity = `${target.provider}\u0000${target.keyId}`
-    if (seen.has(identity)) continue
-    seen.add(identity)
-    queue.push(target)
+export function restoreProbeQueue(saved, record) {
+  const queue = pruneProbeQueue(saved, record)
+  const seen = new Set(queue)
+  for (const keyId of buildProbeQueue(record)) {
+    if (seen.has(keyId)) continue
+    seen.add(keyId)
+    queue.push(keyId)
   }
   return queue
 }
 
 /**
- * 从队首选出下一个可探测的目标(原位修改队列)。
+ * 规范化全部供应商的探测队列,并迁移旧版的全局共享队列。
  *
- * - 密钥已被删除(凭据无主):从队列剔除,继续找下一个;
- * - 密钥不可探(isProbeEligible 为假:invalid,或限流冷却中且该渠道没开
- *   "限流中仍探测"):移到队尾跳过,不消耗探测等待;到期后自动恢复参选;
- * - 渠道开着"限流中仍探测"时(余额型默认开),冷却中的限流密钥照样可探:
- *   它们不可轮换,但必须先探到"充值已到账"才能恢复,不能沉在队列里干等;
- * - 整条队列扫完都没有可探目标(全池 invalid/冷却中/空池):
- *   返回 exhausted,让宿主休眠一轮再扫,避免空转打满 CPU。
+ * 旧版 probeQueue 是跨供应商的目标数组;迁移时按供应商分组,
+ * 各供应商内部的相对探测顺序保持不变。新结构已存在时以新结构为准;
+ * 只有新字段缺失或损坏时才回退读取旧字段。
  *
- * @param queue 探测队列(原位修改)
- * @param providers 当前内存态的供应商集合
- * @param now 当前时间戳
- * @param adapterIdOf 渠道 → 额度适配器 id 的解析函数;缺省表示不支持探测
- *   (此时按"未开启"处理,与旧行为一致)
- * @returns {{target?: {provider, keyId}, exhausted?: boolean}}
+ * @param savedQueues 持久化的按供应商队列映射(probeQueues)
+ * @param legacyQueue 旧版全局队列(probeQueue)
+ * @param providers 当前已纳管供应商集合
+ * @returns {Record<string, string[]>} 规范化后的独立队列映射
  */
-export function pickProbeTarget(queue, providers, now, adapterIdOf) {
-  if (!Array.isArray(queue)) return { exhausted: true }
-  /** 本轮内按渠道缓存适配器解析结果,避免同一渠道的密钥重复解析。 */
-  const adapterIds = new Map()
-  const adapterIdOfCached = provider => {
-    if (!adapterIds.has(provider)) {
-      adapterIds.set(provider, typeof adapterIdOf === 'function' ? adapterIdOf(provider) : undefined)
+export function normalizeProbeQueues(savedQueues, legacyQueue, providers) {
+  const result = {}
+  if (providers === null || typeof providers !== 'object') return result
+  const hasSavedQueues = savedQueues !== null && typeof savedQueues === 'object' && !Array.isArray(savedQueues)
+  const legacyByProvider = new Map()
+  if (!hasSavedQueues && Array.isArray(legacyQueue)) {
+    for (const target of legacyQueue) {
+      if (target === null || typeof target !== 'object') continue
+      if (typeof target.provider !== 'string' || typeof target.keyId !== 'string') continue
+      const queue = legacyByProvider.get(target.provider)
+      if (queue === undefined) legacyByProvider.set(target.provider, [target.keyId])
+      else queue.push(target.keyId)
     }
-    return adapterIds.get(provider)
   }
+  for (const record of Object.values(providers)) {
+    if (record === null || typeof record !== 'object' || typeof record.provider !== 'string') continue
+    const provider = record.provider
+    let saved = []
+    if (hasSavedQueues) {
+      const own = Object.prototype.hasOwnProperty.call(savedQueues, provider) ? savedQueues[provider] : undefined
+      if (Array.isArray(own)) saved = own
+    } else {
+      saved = legacyByProvider.get(provider) ?? []
+    }
+    result[provider] = restoreProbeQueue(saved, record)
+  }
+  return result
+}
+
+/**
+ * 从某供应商的队首选出下一个可探测的密钥(原位修改该供应商队列)。
+ *
+ * - 密钥已被删除:从队列剔除,继续找下一个;
+ * - 密钥不可探(invalid,或限流冷却中且该渠道没开"限流中仍探测"):
+ *   移到该供应商自己的队尾跳过,不消耗探测等待;
+ * - 整条队列扫完仍没有可探目标:返回 exhausted,该供应商单独休眠一轮;
+ *   其它供应商的队列与计时器不受影响。
+ *
+ * @param queue 单个供应商的探测队列(原位修改)
+ * @param record 该供应商当前内存态记录
+ * @param now 当前时间戳
+ * @param adapterIdOrOf 该渠道的额度适配器 id,或返回它的解析函数
+ * @returns {{target?: string, exhausted?: boolean}} target 为密钥 id
+ */
+export function pickProbeTarget(queue, record, now, adapterIdOrOf) {
+  if (!Array.isArray(queue)) return { exhausted: true }
+  if (record === null || typeof record !== 'object') return { exhausted: true }
+  const keys = Array.isArray(record.keys) ? record.keys : []
+  const adapterId = typeof adapterIdOrOf === 'function' ? adapterIdOrOf(record.provider) : adapterIdOrOf
   let scanned = 0
   while (scanned < queue.length) {
-    const target = queue.shift()
-    const record = target !== undefined ? providers?.[target.provider] : undefined
-    const key = record !== undefined && Array.isArray(record.keys)
-      ? record.keys.find(entry => entry?.id === target.keyId)
-      : undefined
-    if (record === undefined || key === undefined) {
-      // 密钥或整个供应商已被删除:不回队,队列长度收缩。
+    const entry = queue.shift()
+    const keyId = typeof entry === 'string'
+      ? entry
+      : (entry !== null && typeof entry === 'object' && typeof entry.keyId === 'string' ? entry.keyId : null)
+    if (keyId === null) continue
+    const key = keys.find(item => item?.id === keyId)
+    if (key === undefined) {
+      // 密钥已删除:不回队,队列长度收缩。
       continue
     }
-    // 同一渠道的多把密钥共用一次适配器解析:adapterIdOf 要读全量设置快照,
-    // 在扫描循环里按密钥重复调用会放大成 O(该渠道密钥数) 次 describe。
-    const adapterId = adapterIdOfCached(record.provider)
     if (!isProbeEligible(key, now, probeWhileLimitedOf(record, adapterId))) {
-      // 不可探:移到队尾,下次轮到时若已过冷却即可参与调度。
-      queue.push(target)
+      queue.push(keyId)
       scanned += 1
       continue
     }
-    return { target }
+    return { target: keyId }
   }
-  // 扫描数等于队列长度:剩下的全是本轮不可选的密钥,已全部移回队尾。
   return { exhausted: true }
 }
 
 /**
- * 探测完成后把目标追加到队尾,继续参与公平调度。
- * 密钥可能在探测期间被删除:此时队里已无此目标,追加即重复探测,
- * 因此按 provider+keyId 校验仍存在才回队。
+ * 探测完成后把密钥追加到所属供应商的队尾。
+ *
+ * 密钥可能在探测期间被删除:此时不回队。重复回队同样跳过,
+ * 避免同一把密钥被连续探测两次。
  */
-export function requeueProbe(queue, providers, target) {
-  if (!Array.isArray(queue) || target === null || typeof target !== 'object') return
-  const record = providers?.[target.provider]
-  if (record === undefined || !Array.isArray(record.keys)) return
-  if (!record.keys.some(entry => entry?.id === target.keyId)) return
-  // 持久化恢复或其它调度路径可能已把目标放回队列:不能重复追加,否则同一把会被连续探两次。
-  if (queue.some(entry => entry?.provider === target.provider && entry?.keyId === target.keyId)) return
-  queue.push({ provider: target.provider, keyId: target.keyId })
+export function requeueProbe(queue, record, keyId) {
+  if (!Array.isArray(queue) || typeof keyId !== 'string') return
+  if (record === null || typeof record !== 'object' || !Array.isArray(record.keys)) return
+  if (!record.keys.some(entry => entry?.id === keyId)) return
+  const present = queue.some(entry => (typeof entry === 'string' ? entry : entry?.keyId) === keyId)
+  if (present) return
+  queue.push(keyId)
 }
 
 /**

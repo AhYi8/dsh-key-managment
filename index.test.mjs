@@ -9,9 +9,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, API_PATH } from './index.js'
+import { backupFileName, encryptSnapshot, SNAPSHOT_VERSION } from './backup.js'
 
 /**
  * 插件的状态文件路径取自 DSH_PROFILE_DIR / DSH_HOME,默认会落到真实
@@ -84,7 +86,7 @@ function mockCtx(disposers) {
     inject(names, callback) {
       const scope = {
         settings: ctx.settings,
-        configEditor: undefined,
+        configEditor: ctx.configEditor,
         webServer: ctx.webServer,
         effect: ctx.effect,
       }
@@ -100,6 +102,7 @@ function mockCtx(disposers) {
     /** 宿主内置日志器:插件必须走 ctx.logger,不能直接取 ctx.warn。 */
     logger: {
       warn(message) { warnings.push(message) },
+      info() { /* 成功路径日志不参与断言 */ },
     },
   }
   // 复刻宿主真实行为:读取未声明的 ctx 属性会直接抛错。
@@ -120,7 +123,7 @@ function apiOf(ctx, disposers, config = {}) {
   const original = ctx.webServer.register
   // 捕获整条路由声明,而不只是 handler:auth 契约本身也要能被断言。
   ctx.webServer.register = (entry) => { route = entry }
-  // quotaProbe:false —— 后台公平调度不探测,免得测试真的去请求厂商接口。
+  // quotaProbe:false —— 后台探测不启动,免得测试真的去请求厂商接口。
   // 测试跑在 node --test --test-force-exit 下:探测循环的清理函数会取消
   // 挂起的定时器,这里关掉探测只是避免假凭据打出真实网络请求。
   apply(ctx, { quotaProbe: false, fairProbeIntervalSec: 3600, ...config })
@@ -181,6 +184,70 @@ function withAdoptableProvider(ctx, credentials) {
     ns: 'llm-pi-ai',
     value: { providers: { 'minimax-cn': { apiKeyEnv: 'MINIMAX_CN_API_KEY' } } },
   }]
+}
+
+/** 配置多个可纳管的 Key 型供应商,供并发探测用例使用。 */
+function withProbeProviders(ctx, credentials, entries) {
+  const profiles = {}
+  for (const [provider, displayName, ref] of entries) {
+    credentials.set(ref, `sk-original-${provider}`)
+    profiles[provider] = { apiKeyEnv: ref }
+  }
+  ctx.llm.listConfigurableProviders = async () => entries.map(([provider, displayName]) => ({
+    provider,
+    displayName,
+    settingsNs: 'llm-pi-ai',
+    settingsPath: ['providers', provider],
+  }))
+  ctx.settings.describe = () => [{
+    ns: 'llm-pi-ai',
+    value: { providers: profiles },
+  }]
+}
+
+/** 两家供应商的合法探测响应,确保桩请求能真正落定 ok 状态。 */
+function probeBodyOf(provider) {
+  if (provider === 'deepseek-official') {
+    return {
+      is_available: true,
+      balance_infos: [{ currency: 'CNY', total_balance: '12.34' }],
+    }
+  }
+  return {
+    base_resp: { status_code: 0 },
+    model_remains: [{ model_name: 'general', current_interval_remaining_percent: 50 }],
+  }
+}
+
+/** 轮询等待条件成立;超时直接失败,避免并发调度用例悄悄吞掉回归。 */
+async function waitUntil(check, description, timeout = 5_000) {
+  const deadline = Date.now() + timeout
+  while (Date.now() < deadline) {
+    try {
+      const value = await check()
+      if (value) return value
+    } catch {
+      // 原子写盘改名期间文件可能短暂不可读,继续重试。
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.fail(description)
+}
+
+/** 起一个只返回固定备份字节的本机 WebDAV 桩,用于走真实恢复下载链路。 */
+async function withBackupServer(payload, fn) {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/octet-stream' })
+    res.end(payload)
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const { port } = server.address()
+    return await fn(`http://127.0.0.1:${port}/dav`)
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise(resolve => server.close(resolve))
+  }
 }
 
 test('index.js:纳管后可添加密钥,切换后原引用值随之替换', async () => {
@@ -248,7 +315,7 @@ test('index.js:重启后从持久化的探测队列继续,不回到供应商密�
       }]
     }
     const statePath = join(dir, 'key-managment-state.json')
-    const readQueue = async () => JSON.parse(await readFile(statePath, 'utf8')).probeQueue
+    const readQueue = async () => JSON.parse(await readFile(statePath, 'utf8')).probeQueues[provider]
     const waitForQueue = async (expected) => {
       const wanted = JSON.stringify(expected)
       const deadline = Date.now() + 5_000
@@ -277,11 +344,7 @@ test('index.js:重启后从持久化的探测队列继续,不回到供应商密�
     await firstApi({ action: 'addKey', provider, value: 'sk-third' })
     const initial = await readQueue()
     assert.equal(initial.length, 3)
-    assert.notDeepEqual(initial, [
-      { provider, keyId: initial[2].keyId },
-      { provider, keyId: initial[1].keyId },
-      { provider, keyId: initial[0].keyId },
-    ])
+    assert.notDeepEqual(initial, [...initial].reverse())
     const savedCredentials = new Map(first.credentials)
     stopAll()
 
@@ -300,6 +363,606 @@ test('index.js:重启后从持久化的探测队列继续,不回到供应商密�
     // 再重启一次:上次的队首已经前进到 initial[1],这次应探它并继续后移。
     startProbing()
     await waitForQueue([initial[2], initial[0], initial[1]])
+  })
+})
+
+test('index.js:不同供应商并发探测,慢供应商不阻塞另一家继续轮转', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const statePath = join(dir, 'key-managment-state.json')
+    const { ctx, credentials } = mockCtx(disposers)
+    withProbeProviders(ctx, credentials, [
+      ['minimax-cn', 'MiniMax CN', 'MINIMAX_CN_API_KEY'],
+      ['deepseek-official', 'DeepSeek', 'DEEPSEEK_OFFICIAL_API_KEY'],
+    ])
+    const realFetch = globalThis.fetch
+    const calls = { minimax: [], deepseek: [] }
+    globalThis.fetch = (url) => {
+      const provider = String(url).includes('deepseek.com') ? 'deepseek-official' : 'minimax-cn'
+      const kind = provider === 'deepseek-official' ? 'deepseek' : 'minimax'
+      return new Promise(resolve => {
+        calls[kind].push(() => resolve({
+          ok: true,
+          status: 200,
+          json: async () => probeBodyOf(provider),
+        }))
+      })
+    }
+    try {
+      // 间隔拉到 1 秒:同一家仍受间隔约束,另一家不应被拖住。
+      const api = apiOf(ctx, disposers, { quotaProbe: true, fairProbeIntervalSec: 1 })
+      await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+      await api({ action: 'adoptProvider', provider: 'deepseek-official' })
+
+      // 两个请求都真正发出且都没有完成时,才证明它们在并发而不是排队。
+      await waitUntil(
+        () => calls.minimax.length >= 1 && calls.deepseek.length >= 1,
+        '两家供应商的首个探测请求应同时到达桩 fetch',
+      )
+      const status = await api({ action: 'probeStatus' })
+      const active = status.providers.filter(entry => entry.probing !== null)
+      assert.deepEqual(active.map(entry => entry.provider).sort(), ['deepseek-official', 'minimax-cn'])
+      assert.equal(status.queued, 0)
+
+      // 只放行 MiniMax:它在间隔后必须能发起自己的第二轮,而 DeepSeek 仍卡在第一轮。
+      calls.minimax.shift()()
+      await waitUntil(
+        async () => {
+          const disk = JSON.parse(await readFile(statePath, 'utf8'))
+          return disk.providers['minimax-cn'].keys[0].health === 'ok'
+        },
+        'MiniMax 首次探测应独立落定健康状态',
+      )
+      await waitUntil(() => calls.minimax.length >= 1, 'MiniMax 应在自己的间隔后继续第二轮探测')
+      assert.equal(calls.deepseek.length, 1, 'DeepSeek 挂起期间不应产生第二个请求')
+      const during = await api({ action: 'probeStatus' })
+      const byProvider = Object.fromEntries(during.providers.map(entry => [entry.provider, entry]))
+      assert.notEqual(byProvider['minimax-cn'].probing, null)
+      assert.notEqual(byProvider['deepseek-official'].probing, null)
+
+      // 放行剩余请求:两端都完成后,共享状态文件的最终写入必须保留两家的进度与结论。
+      calls.deepseek.shift()()
+      for (const release of calls.minimax.splice(0)) release()
+      const final = await waitUntil(async () => {
+        const disk = JSON.parse(await readFile(statePath, 'utf8'))
+        return disk.providers['deepseek-official'].keys[0].health === 'ok'
+          && disk.providers['minimax-cn'].keys[0].health === 'ok'
+          ? disk
+          : null
+      }, '两家供应商的探测结论都应落盘')
+      assert.deepEqual(Object.keys(final.probeQueues).sort(), ['deepseek-official', 'minimax-cn'])
+      for (const provider of ['minimax-cn', 'deepseek-official']) {
+        const keyId = final.providers[provider].keys[0].id
+        assert.deepEqual(final.probeQueues[provider], [keyId])
+      }
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
+test('index.js:同一供应商多把密钥保持串行并遵守各自间隔', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const first = mockCtx(disposers)
+    withProbeProviders(first.ctx, first.credentials, [
+      ['minimax-cn', 'MiniMax CN', 'MINIMAX_CN_API_KEY'],
+    ])
+    const firstApi = apiOf(first.ctx, disposers)
+    await firstApi({ action: 'adoptProvider', provider: 'minimax-cn' })
+    await firstApi({ action: 'addKey', provider: 'minimax-cn', value: 'sk-second' })
+    const savedCredentials = new Map(first.credentials)
+    for (const dispose of disposers.splice(0).reverse()) dispose()
+
+    const realFetch = globalThis.fetch
+    const starts = []
+    const ends = []
+    let inFlight = 0
+    let maxInFlight = 0
+    globalThis.fetch = async () => {
+      starts.push(Date.now())
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      ends.push(Date.now())
+      inFlight -= 1
+      return {
+        ok: true,
+        status: 200,
+        json: async () => probeBodyOf('minimax-cn'),
+      }
+    }
+    try {
+      const second = mockCtx(disposers)
+      for (const [ref, value] of savedCredentials) second.credentials.set(ref, value)
+      withProbeProviders(second.ctx, second.credentials, [
+        ['minimax-cn', 'MiniMax CN', 'MINIMAX_CN_API_KEY'],
+      ])
+      apiOf(second.ctx, disposers, { quotaProbe: true, fairProbeIntervalSec: 1 })
+      await waitUntil(() => starts.length >= 2, '同一供应商的第二把密钥应在间隔后开始探测', 4_000)
+
+      // 两把密钥绝不重叠在途,第二把必须等第一把结束并再等配置的间隔。
+      assert.equal(maxInFlight, 1)
+      assert.ok(starts[1] - ends[0] >= 800, `同供应商探测间隔不足:${starts[1] - ends[0]}ms`)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
+test('index.js:在途期间删除同供应商的另一把密钥不会把在途密钥挤出队列', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const provider = 'minimax-cn'
+    const first = mockCtx(disposers)
+    withProbeProviders(first.ctx, first.credentials, [
+      [provider, 'MiniMax CN', 'MINIMAX_CN_API_KEY'],
+    ])
+    const firstApi = apiOf(first.ctx, disposers)
+    await firstApi({ action: 'adoptProvider', provider })
+    await firstApi({ action: 'addKey', provider, value: 'sk-second' })
+    const added = await firstApi({ action: 'addKey', provider, value: 'sk-third' })
+    const keys = added.providers[0].keys
+    const active = keys.find(key => key.alias === 'Key_1')
+    const deleting = keys.find(key => key.alias === 'Key_2')
+    const inFlight = keys.find(key => key.alias === 'Key_3')
+    const savedCredentials = new Map(first.credentials)
+    for (const dispose of disposers.splice(0).reverse()) dispose()
+
+    const realFetch = globalThis.fetch
+    let releaseFetch
+    let markStarted
+    const fetchStarted = new Promise(resolve => { markStarted = resolve })
+    globalThis.fetch = () => {
+      markStarted()
+      return new Promise(resolve => {
+        releaseFetch = () => resolve({
+          ok: true,
+          status: 200,
+          json: async () => probeBodyOf(provider),
+        })
+      })
+    }
+    try {
+      const second = mockCtx(disposers)
+      for (const [ref, value] of savedCredentials) second.credentials.set(ref, value)
+      withProbeProviders(second.ctx, second.credentials, [
+        [provider, 'MiniMax CN', 'MINIMAX_CN_API_KEY'],
+      ])
+      const api = apiOf(second.ctx, disposers, { quotaProbe: true, fairProbeIntervalSec: 3600 })
+      await fetchStarted
+
+      // Key_3 正在探测;删除队列里的 Key_2 会清理该供应商队列,但不能替换数组身份。
+      await api({ action: 'deleteKey', provider, keyId: deleting.id })
+      releaseFetch()
+      const disk = await waitUntil(async () => {
+        const data = JSON.parse(await readFile(join(dir, 'key-managment-state.json'), 'utf8'))
+        return data.providers[provider].keys.find(key => key.id === inFlight.id)?.health === 'ok'
+          ? data
+          : null
+      }, '在途密钥完成后应落定健康状态')
+      // 被删的 Key_2 已被清理;在途的 Key_3 必须正常回到 Key_1 之后。
+      assert.deepEqual(disk.probeQueues[provider], [active.id, inFlight.id])
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
+test('index.js:探测途中移除供应商会丢弃迟到结果且不残留队列', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const statePath = join(dir, 'key-managment-state.json')
+    const { ctx, credentials } = mockCtx(disposers)
+    withProbeProviders(ctx, credentials, [
+      ['minimax-cn', 'MiniMax CN', 'MINIMAX_CN_API_KEY'],
+    ])
+    const realFetch = globalThis.fetch
+    let releaseFetch
+    let markStarted
+    const fetchStarted = new Promise(resolve => { markStarted = resolve })
+    globalThis.fetch = () => {
+      markStarted()
+      return new Promise(resolve => {
+        releaseFetch = () => resolve({
+          ok: true,
+          status: 200,
+          json: async () => probeBodyOf('minimax-cn'),
+        })
+      })
+    }
+    try {
+      const api = apiOf(ctx, disposers, { quotaProbe: true, fairProbeIntervalSec: 3600 })
+      await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+      await fetchStarted
+      const removed = await api({ action: 'removeProvider', provider: 'minimax-cn' })
+      assert.equal(removed.ok, true)
+      releaseFetch()
+      await new Promise(resolve => setTimeout(resolve, 100))
+
+      const state = await api({ action: 'getState' })
+      assert.equal(state.providers.length, 0)
+      assert.deepEqual(state.quotas, {})
+      const status = await api({ action: 'probeStatus' })
+      assert.equal(status.probing, null)
+      assert.deepEqual(status.providers, [])
+      assert.equal(status.queued, 0)
+      const disk = JSON.parse(await readFile(statePath, 'utf8'))
+      assert.equal('minimax-cn' in disk.providers, false)
+      assert.equal('minimax-cn' in disk.probeQueues, false)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
+test('index.js:关闭探测会停止各供应商计时,重新开启后恢复', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withProbeProviders(ctx, credentials, [
+      ['minimax-cn', 'MiniMax CN', 'MINIMAX_CN_API_KEY'],
+    ])
+    const realFetch = globalThis.fetch
+    let fetchCount = 0
+    globalThis.fetch = async () => {
+      fetchCount += 1
+      return {
+        ok: true,
+        status: 200,
+        json: async () => probeBodyOf('minimax-cn'),
+      }
+    }
+    try {
+      const flags = { enabled: true }
+      ctx.fiber = { entry: { id: 'review-plugin' } }
+      ctx.configEditor = {
+        async edit(entry, updater) {
+          const next = updater({ quotaProbe: flags.enabled, fairProbeIntervalSec: 3600 })
+          flags.enabled = next.quotaProbe === true
+        },
+      }
+      // live() 支持读取带 get() 的易变配置对象,用它模拟设置页热切换开关。
+      const api = apiOf(ctx, disposers, {
+        quotaProbe: { get: () => flags.enabled },
+        fairProbeIntervalSec: 3600,
+      })
+      await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+      await waitUntil(() => fetchCount >= 1, '开启探测后应立即发起首次探测')
+      await waitUntil(async () => {
+        const disk = JSON.parse(await readFile(join(dir, 'key-managment-state.json'), 'utf8'))
+        return disk.providers['minimax-cn'].keys[0].health === 'ok'
+      }, '首次探测完成后工作器应进入长间隔等待')
+
+      // 走真实 setConfig 动作:写入后应立即对账取消长等待,不能等下一秒巡检。
+      const disabled = await api({ action: 'setConfig', quotaProbe: false })
+      assert.equal(disabled.ok, true)
+      await new Promise(resolve => setTimeout(resolve, 100))
+      const frozen = fetchCount
+      assert.equal(frozen, 1)
+      const off = await api({ action: 'probeStatus' })
+      assert.equal(off.enabled, false)
+      assert.equal(off.probing, null)
+      assert.ok(off.providers.every(entry => entry.probing === null && entry.next === null && entry.nextAt === 0))
+
+      const enabled = await api({ action: 'setConfig', quotaProbe: true })
+      assert.equal(enabled.ok, true)
+      await waitUntil(() => fetchCount >= 2, '重新开启后应立即恢复探测')
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
+test('index.js:关闭探测后放行的迟到成功响应不落定健康也不写余额快照', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withProbeProviders(ctx, credentials, [
+      ['minimax-cn', 'MiniMax CN', 'MINIMAX_CN_API_KEY'],
+    ])
+    const realFetch = globalThis.fetch
+    let releaseFetch
+    let markStarted
+    const fetchStarted = new Promise(resolve => { markStarted = resolve })
+    globalThis.fetch = () => {
+      markStarted()
+      return new Promise(resolve => {
+        releaseFetch = () => resolve({
+          ok: true,
+          status: 200,
+          json: async () => probeBodyOf('minimax-cn'),
+        })
+      })
+    }
+    try {
+      const flags = { enabled: true }
+      const api = apiOf(ctx, disposers, {
+        quotaProbe: { get: () => flags.enabled },
+        fairProbeIntervalSec: 3600,
+      })
+      await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+      await fetchStarted
+
+      // 不等每秒巡检,直接关闭开关;此前已发出的请求随后才成功返回。
+      flags.enabled = false
+      releaseFetch()
+      await new Promise(resolve => setTimeout(resolve, 120))
+
+      const state = await api({ action: 'getState' })
+      assert.deepEqual(state.quotas, {})
+      assert.equal(state.providers[0].keys[0].health, 'unknown')
+      const diskState = JSON.parse(await readFile(join(dir, 'key-managment-state.json'), 'utf8'))
+      assert.equal(diskState.providers['minimax-cn'].keys[0].health, 'unknown')
+      const diskQuota = JSON.parse(await readFile(join(dir, 'key-managment-quota.json'), 'utf8').catch(() => '{}'))
+      assert.deepEqual(diskQuota, {})
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
+test('index.js:恢复期间旧工作器退出不会补起旧代次,旧凭据结果不覆盖恢复状态', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const provider = 'minimax-cn'
+    const originalRef = 'MINIMAX_CN_API_KEY'
+    const keyId = 'k_restore_same'
+    const localPoolRef = 'KEYMGR_REVIEW_LOCAL_POOL'
+    const encryptKey = 'review-backup-pass'
+    const snapshot = {
+      version: SNAPSHOT_VERSION,
+      stateVersion: 1,
+      createdAt: Date.now(),
+      providers: {
+        [provider]: {
+          provider,
+          displayName: 'MiniMax CN',
+          settingsNs: 'llm-pi-ai',
+          keyRef: originalRef,
+          keyRefValue: 'sk-backup-original',
+          activeKeyId: keyId,
+          rotation: { mode: 'manual', intervalMs: 0, requests: 0 },
+          cursor: 0,
+          requestCount: 0,
+          lastRotatedAt: 0,
+          keys: [{
+            id: keyId,
+            alias: 'Key_1',
+            createdAt: 1,
+            lastUsedAt: 0,
+            health: 'unknown',
+            cooldownUntil: 0,
+            cooldownLevel: 0,
+            cooldownReason: '',
+            value: 'sk-backup-original',
+          }],
+        },
+      },
+    }
+    const payload = await encryptSnapshot(snapshot, encryptKey)
+    const name = backupFileName('review-device', new Date('2026-01-02T03:04:05Z'))
+    await withBackupServer(payload, async (webdavUrl) => {
+      const { ctx, credentials } = mockCtx(disposers)
+      withProbeProviders(ctx, credentials, [[provider, 'MiniMax CN', originalRef]])
+      credentials.set(originalRef, 'sk-local-original')
+      credentials.set(localPoolRef, 'sk-local-original')
+      await writeFile(join(dir, 'key-managment-state.json'), JSON.stringify({
+        version: 1,
+        providers: {
+          [provider]: {
+            provider,
+            displayName: 'MiniMax CN',
+            settingsNs: 'llm-pi-ai',
+            keyRef: originalRef,
+            activeKeyId: keyId,
+            keys: [{
+              id: keyId,
+              alias: 'Key_1',
+              ref: localPoolRef,
+              createdAt: 1,
+              lastUsedAt: 0,
+              health: 'ok',
+              cooldownUntil: 0,
+              cooldownLevel: 0,
+              cooldownReason: '',
+            }],
+          },
+        },
+        probeQueues: { [provider]: [keyId] },
+      }), 'utf8')
+      // 预置将被恢复淘汰的余额快照:同供应商旧密钥与已移除供应商的条目
+      // 都必须在恢复后从内存和磁盘一起消失。
+      await writeFile(join(dir, 'key-managment-quota.json'), JSON.stringify({
+        [`${provider}\u0000${keyId}`]: { status: 'ok', fetchedAt: 1, provider, keyId, windows: [] },
+        [`${provider}\u0000k_removed`]: { status: 'ok', fetchedAt: 1, provider, keyId: 'k_removed', windows: [] },
+        'removed-provider\u0000k_old': { status: 'ok', fetchedAt: 1, provider: 'removed-provider', keyId: 'k_old', windows: [] },
+      }), 'utf8')
+
+      const realSet = ctx.credentials.set.bind(ctx.credentials)
+      let holdNextPoolSet = false
+      let markHeld
+      let releaseHold
+      const held = new Promise(resolve => { markHeld = resolve })
+      const holdGate = new Promise(resolve => { releaseHold = resolve })
+      ctx.credentials.set = async (ref, value) => {
+        if (holdNextPoolSet && ref.startsWith('KEYMGR_MINIMAX_CN_')) {
+          holdNextPoolSet = false
+          markHeld()
+          await holdGate
+        }
+        return realSet(ref, value)
+      }
+
+      const realFetch = globalThis.fetch
+      const authorizations = []
+      let releaseOldFetch
+      let markFirstFetch
+      const firstFetchStarted = new Promise(resolve => { markFirstFetch = resolve })
+      const fetchCalls = []
+      globalThis.fetch = async (url, options) => {
+        fetchCalls.push(String(url))
+        authorizations.push(options?.headers?.authorization ?? '')
+        if (fetchCalls.length === 1) {
+          markFirstFetch()
+          await new Promise(resolve => { releaseOldFetch = resolve })
+          return { ok: true, status: 200, json: async () => probeBodyOf(provider) }
+        }
+        // 恢复后的新工作器使用备份凭据;桩返回 401,备份中的 invalid 应保持。
+        return { ok: false, status: 401, json: async () => ({}) }
+      }
+      try {
+        const api = apiOf(ctx, disposers, {
+          quotaProbe: true,
+          fairProbeIntervalSec: 3600,
+          webdavUrl,
+          webdavUsername: 'review',
+          webdavPassword: 'review',
+          webdavDir: 'dav',
+          webdavEncryptKey: encryptKey,
+          webdavDevice: 'review-device',
+        })
+        await firstFetchStarted
+
+        holdNextPoolSet = true
+        const restoring = api({ action: 'backupRestore', file: name })
+        // held 一直不来时让恢复本身的失败立即冒出来,而不是陪等到测试超时。
+        await Promise.race([
+          held,
+          restoring.then(result => { throw new Error(`恢复未停在凭据写入桩处:${JSON.stringify(result)}`) }),
+        ])
+        // 此时恢复已取消旧工作器且仍停在凭据写入:旧请求仍挂起,不得出现第二个请求。
+        await new Promise(resolve => setTimeout(resolve, 150))
+        assert.equal(fetchCalls.length, 1, '恢复暂停期间不得重新启动旧代次工作器')
+        releaseHold()
+        const restored = await restoring
+        assert.equal(restored.ok, true, `恢复应成功:${JSON.stringify(restored)}`)
+
+        // 旧请求仍占着同 provider/keyId 的在途 Promise:恢复后手动刷新不能复用它。
+        const manual = await api({ action: 'quotaKey', provider, keyId, force: true })
+        assert.equal(manual.ok, true)
+        assert.equal(manual.payload.status, 'error')
+        assert.equal(fetchCalls.length, 2, '手动刷新必须发起使用恢复后凭据的新请求')
+        releaseOldFetch()
+        // 恢复后的密钥已被新凭据结论判为 invalid,新工作器不会继续请求;
+        // 旧凭据迟到返回的 ok 也不得把它翻回有效。
+        await new Promise(resolve => setTimeout(resolve, 180))
+        assert.equal(fetchCalls.length, 2, 'invalid 密钥不应被后台再次探测')
+        assert.match(authorizations[0], /sk-local-original/)
+        assert.match(authorizations[1], /sk-backup-original/)
+        const disk = await waitUntil(async () => {
+          const stateDisk = JSON.parse(await readFile(join(dir, 'key-managment-state.json'), 'utf8'))
+          const quotaDisk = JSON.parse(await readFile(join(dir, 'key-managment-quota.json'), 'utf8'))
+          return stateDisk.providers[provider].keys[0].health === 'invalid'
+            && Object.keys(quotaDisk).length === 0
+            ? stateDisk
+            : null
+        }, '旧响应到达后恢复状态仍应保持新凭据的 invalid 结论')
+        const state = await api({ action: 'getState' })
+        assert.equal(state.providers[0].keys[0].health, 'invalid')
+        assert.equal(disk.providers[provider].keys[0].health, 'invalid')
+        assert.deepEqual(state.quotas, {})
+        const diskQuota = JSON.parse(await readFile(join(dir, 'key-managment-quota.json'), 'utf8'))
+        assert.deepEqual(diskQuota, {})
+      } finally {
+        globalThis.fetch = realFetch
+      }
+    })
+  })
+})
+
+test('index.js:恢复失败回滚会恢复被覆盖的原始凭据,只清理本次新建的池引用', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const encryptKey = 'review-rollback-pass'
+    const snapshot = {
+      version: SNAPSHOT_VERSION,
+      stateVersion: 1,
+      createdAt: Date.now(),
+      providers: {
+        'minimax-cn': {
+          provider: 'minimax-cn',
+          displayName: 'MiniMax CN',
+          settingsNs: 'llm-pi-ai',
+          keyRef: 'MINIMAX_CN_API_KEY',
+          keyRefValue: 'sk-backup-minimax',
+          activeKeyId: 'backup-a1',
+          rotation: { mode: 'manual', intervalMs: 0, requests: 0 },
+          cursor: 0,
+          requestCount: 0,
+          lastRotatedAt: 0,
+          keys: [{
+            id: 'backup-a1',
+            alias: 'Key_1',
+            createdAt: 1,
+            lastUsedAt: 0,
+            health: 'ok',
+            cooldownUntil: 0,
+            cooldownLevel: 0,
+            cooldownReason: '',
+            value: 'sk-backup-minimax',
+          }],
+        },
+        'deepseek-official': {
+          provider: 'deepseek-official',
+          displayName: 'DeepSeek',
+          settingsNs: 'llm-pi-ai',
+          keyRef: 'DEEPSEEK_OFFICIAL_API_KEY',
+          keyRefValue: 'sk-backup-deepseek',
+          activeKeyId: 'backup-b1',
+          rotation: { mode: 'manual', intervalMs: 0, requests: 0 },
+          cursor: 0,
+          requestCount: 0,
+          lastRotatedAt: 0,
+          keys: [{
+            id: 'backup-b1',
+            alias: 'Key_1',
+            createdAt: 1,
+            lastUsedAt: 0,
+            health: 'ok',
+            cooldownUntil: 0,
+            cooldownLevel: 0,
+            cooldownReason: '',
+            value: 'sk-backup-deepseek',
+          }],
+        },
+      },
+    }
+    const payload = await encryptSnapshot(snapshot, encryptKey)
+    const name = backupFileName('review-device', new Date('2026-01-02T03:04:05Z'))
+    await withBackupServer(payload, async (webdavUrl) => {
+      const { ctx, credentials } = mockCtx(disposers)
+      withProbeProviders(ctx, credentials, [
+        ['minimax-cn', 'MiniMax CN', 'MINIMAX_CN_API_KEY'],
+        ['deepseek-official', 'DeepSeek', 'DEEPSEEK_OFFICIAL_API_KEY'],
+      ])
+      const api = apiOf(ctx, disposers, {
+        quotaProbe: false,
+        webdavUrl,
+        webdavUsername: 'review',
+        webdavPassword: 'review',
+        webdavDir: 'dav',
+        webdavEncryptKey: encryptKey,
+        webdavDevice: 'review-device',
+      })
+      await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+      const localStateBefore = await readFile(join(dir, 'key-managment-state.json'), 'utf8')
+      const credentialKeysBefore = [...credentials.keys()].sort()
+
+      const realSet = ctx.credentials.set.bind(ctx.credentials)
+      let restorePoolSets = 0
+      ctx.credentials.set = async (ref, value) => {
+        if (ref.startsWith('KEYMGR_')) {
+          restorePoolSets += 1
+          // A 供应商的新池引用与原始引用已写入;写 B 的新池引用时模拟失败。
+          if (restorePoolSets === 2) throw new Error('模拟凭据写入失败')
+        }
+        return realSet(ref, value)
+      }
+
+      const failed = await api({ action: 'backupRestore', file: name })
+      assert.equal(failed.ok, false)
+      assert.match(String(failed.error), /模拟凭据写入失败/)
+      // 原始生效凭据必须恢复本地旧值,不能被回滚 unset 或停留在备份值。
+      assert.equal(credentials.get('MINIMAX_CN_API_KEY'), 'sk-original-minimax-cn')
+      assert.equal(credentials.get('DEEPSEEK_OFFICIAL_API_KEY'), 'sk-original-deepseek-official')
+      assert.deepEqual([...credentials.keys()].sort(), credentialKeysBefore)
+      assert.equal(await readFile(join(dir, 'key-managment-state.json'), 'utf8'), localStateBefore)
+      const state = await api({ action: 'getState' })
+      assert.deepEqual(state.providers.map(entry => entry.provider), ['minimax-cn'])
+    })
   })
 })
 
@@ -480,7 +1143,7 @@ test('index.js:删除密钥后池子里不再有它', async () => {
     assert.equal(deleted.providers[0].keys.some(k => k.id === second.id), false)
     // 持久化队列也不能留着已删除目标,否则重启后会为一个不存在的密钥保留调度空位。
     const disk = JSON.parse(await readFile(join(dir, 'key-managment-state.json'), 'utf8'))
-    assert.deepEqual(disk.probeQueue, [{ provider: 'minimax-cn', keyId: first.id }])
+    assert.deepEqual(disk.probeQueues['minimax-cn'], [first.id])
   })
 })
 

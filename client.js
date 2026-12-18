@@ -1992,7 +1992,7 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 后台探测设置(设置 Tab 内,展开平铺):探测开关 + 探测间隔(秒)。
+     * 后台探测设置(设置 Tab 内,展开平铺):探测开关 + 单供应商探测间隔(秒)。
      * 挂载即拉取配置并开始状态行轮询——该组件只在设置 Tab 激活时才挂载。
      */
     function ProbeConfigSection() {
@@ -2003,6 +2003,8 @@ window.__ModuleLoader__.load({
       const [probeNow, setProbeNow] = useState(null)
       /** 回包到达的本机时刻:与回包里的服务端时刻相减,抵消时钟偏差。 */
       const fetchedAtRef = useRef(0)
+      /** 状态轮询请求序号:只接受最后发出的请求回包,避免乱序旧回包覆盖新状态。 */
+      const pollSeq = useRef(0)
       /** 每秒自增的时钟:驱动倒计时文案重算,而不依赖轮询节奏。 */
       const [, setTickClock] = useState(0)
       const mounted = useRef(true)
@@ -2045,9 +2047,10 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let cancelled = false
         const tick = () => {
+          const ticket = ++pollSeq.current
           api('probeStatus')
             .then(next => {
-              if (cancelled) return
+              if (cancelled || ticket !== pollSeq.current) return
               fetchedAtRef.current = Date.now()
               setProbeNow(next)
             })
@@ -2146,6 +2149,10 @@ window.__ModuleLoader__.load({
               onChange: event => {
                 const checked = event.target.checked
                 setValues(prev => ({ ...prev, quotaProbe: checked }))
+                // 开关切换后旧状态回包立即作废:关掉时不能继续展示上一轮探测行,
+                // 打开时也先等新一次状态回包,避免把旧快照当作当前排程。
+                pollSeq.current += 1
+                setProbeNow(null)
                 save({ quotaProbe: checked })
               },
             }),
@@ -2162,7 +2169,7 @@ window.__ModuleLoader__.load({
               },
             }),
             h('span', null, t('configFallback'))))
-          // 数字:公平调度探测间隔(秒);清空/非法时钳回服务端下限 1 秒(审查 P1-2)。
+          // 数字:单个供应商的探测间隔(秒);清空/非法时钳回服务端下限 1 秒。
           children.push(h('label', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
             h('span', { style: { flex: 1 } }, t('configInterval')),
             h('input', {
@@ -2182,28 +2189,45 @@ window.__ModuleLoader__.load({
               style: numberStyle,
             }),
             h('span', { style: { opacity: 0.6 } }, 's')))
-          // 单行状态标识:优先显示正在探测的密钥;探测间隙(占绝大部分时间)
-          // 显示下一把待调度密钥与实时倒计时。倒计时用回包里的服务端时刻
+          // 每个供应商独立排程,可能同时有多个在探目标:按供应商各显示一行。
+          // 只列出正在探测或已有下一把排程的供应商;倒计时用回包里的服务端时刻
           // 抵消本机时钟偏差,剩余秒数由每秒的自增时钟驱动重算。
           {
             const data = probeNow
-            const probing = data?.probing ?? null
-            const next = data?.next ?? null
+            // 开关可能由本页或其它入口切换:有最新状态回包时以服务端开关为准,
+            // 本页刚切换、回包尚未到达时先用本地值,避免旧回包覆盖关闭语义。
+            const probeEnabled = data !== null ? data?.enabled === true : values?.quotaProbe === true
             const skew = data ? Number(data.now) - fetchedAtRef.current : 0
             const estNow = Date.now() + (Number.isFinite(skew) ? skew : 0)
-            const nextAt = Number(data?.nextAt ?? 0)
-            const remainSec = nextAt > 0 ? Math.max(0, Math.ceil((nextAt - estNow) / 1000)) : null
-            let statusText
-            if (probing !== null) {
-              statusText = `${t('probeNow')}${probing.displayName} / ${probing.alias}`
-            } else if (next !== null && remainSec !== null) {
-              statusText = `${t('probeNext')}${next.displayName} / ${next.alias} · ${remainSec}${t('probeCountdownUnit')}`
-            } else if (values !== null && values.quotaProbe !== true) {
-              statusText = t('probeOff')
-            } else {
-              statusText = t('probeIdle')
+            // 兼容旧版 Host 未下发 providers 数组的短暂窗口,只展示它的汇总字段。
+            const entries = !probeEnabled ? [] : Array.isArray(data?.providers)
+              ? data.providers
+              : (data?.probing || data?.next
+                  ? [{ provider: data.probing?.provider ?? data.next?.provider, probing: data.probing ?? null, next: data.next ?? null, nextAt: data.nextAt }]
+                  : [])
+            const rows = []
+            for (const entry of entries) {
+              const probing = entry?.probing ?? null
+              const next = entry?.next ?? null
+              const nextAt = Number(entry?.nextAt ?? 0)
+              const remainSec = nextAt > 0 ? Math.max(0, Math.ceil((nextAt - estNow) / 1000)) : null
+              if (probing !== null) {
+                rows.push({ provider: entry.provider, active: true, text: `${t('probeNow')}${probing.displayName} / ${probing.alias}` })
+              } else if (next !== null && remainSec !== null) {
+                rows.push({ provider: entry.provider, active: false, text: `${t('probeNext')}${next.displayName} / ${next.alias} · ${remainSec}${t('probeCountdownUnit')}` })
+              }
             }
-            children.push(h('div', { style: { fontSize: 12, opacity: probing !== null ? 0.9 : 0.55 } }, statusText))
+            if (rows.length > 0) {
+              for (const row of rows) {
+                children.push(h('div', {
+                  key: row.provider,
+                  style: { fontSize: 12, opacity: row.active ? 0.9 : 0.55 },
+                }, row.text))
+              }
+            } else {
+              const statusText = probeEnabled ? t('probeIdle') : t('probeOff')
+              children.push(h('div', { style: { fontSize: 12, opacity: 0.55 } }, statusText))
+            }
           }
           if (saved) children.push(h('span', { style: { color: STATUS_COLOR.success } }, t('configSaved')))
         }
@@ -2626,7 +2650,7 @@ window.__ModuleLoader__.load({
         probeSettings: '探测与兜底',
         configQuotaProbe: '启用密钥余额探测',
         configFallback: '密钥失效或额度不足时自动切换',
-        configInterval: '探测间隔(秒)',
+        configInterval: '单供应商探测间隔(秒)',
         probeNow: '正在探测：',
         probeNext: '下一把：',
         probeCountdownUnit: ' 秒后探测',
@@ -2723,7 +2747,7 @@ window.__ModuleLoader__.load({
         probeSettings: 'Probing & fallback',
         configQuotaProbe: 'Enable key quota probing',
         configFallback: 'Auto-switch on invalid key or quota exhaustion',
-        configInterval: 'Probe interval (seconds)',
+        configInterval: 'Per-provider probe interval (seconds)',
         probeNow: 'Probing: ',
         probeNext: 'Next: ',
         probeCountdownUnit: 's to probe',
@@ -2903,4 +2927,3 @@ window.__ModuleLoader__.load({
     }
   },
 })
-

@@ -1,5 +1,5 @@
 /**
- * 验证:插件卸载(执行清理函数)后,公平调度探测循环的等待定时器被取消。
+ * 验证:插件卸载(执行清理函数)后,探测控制面的定时器被取消。
  *
  * 这条守护的是一个真实缺陷:探测循环用 setTimeout 等待下一把,
  * 而清理函数若只置停止标志、不取消挂起的定时器——插件卸载后进程会
@@ -53,13 +53,13 @@ test('index.js:卸载后后台探测定时器被取消,不再吊住进程', asyn
       on() { return () => { } },
       warn() { },
     }
-    // 探测开着、间隔很长:公平调度循环会挂起一枚长等待的定时器。
+    // 探测开着、间隔很长:控制面巡检定时器会常驻后台。
     apply(ctx, { quotaProbe: true, fairProbeIntervalSec: 3600 })
 
     // 等插件把启动闸门放行、建好队列并进入探测间隔等待。
     await new Promise(resolve => setTimeout(resolve, 100))
     const before = pendingTimers()
-    assert.ok(before > 0, '插件应当在后台探测里挂着一枚等待定时器')
+    assert.ok(before > 0, '插件应当在后台探测控制面挂着一枚定时器')
 
     // 卸载:清理函数应当取消那枚定时器。
     for (const dispose of disposers.reverse()) {

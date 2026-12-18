@@ -4,7 +4,7 @@
  *
  * 与原插件的差异:凭据不再走"provider → 环境/凭据存储"链,而是直接用
  * 池内每把密钥的值探测;baseURL 读供应商 profile,缺省回退目录目录端点。
- * 带 TTL 缓存 + 串行探测(厂商用量端点按 IP 限流,不能并发扫)。
+ * 带 TTL 缓存;同一供应商的后台探测由宿主串行调度(厂商用量端点按 IP 限流),不同供应商可并发。
  */
 import { resolveQuotaAdapter } from './quota/registry.js'
 import { withCatalogBaseUrl } from './quota/credentials.js'
@@ -60,7 +60,7 @@ export function queryTimeoutOf(adapter, fallback = QUERY_TIMEOUT_MS) {
  * @param record 供应商纳管记录
  * @param key 池内密钥记录
  * @param profile 供应商 settings profile({ baseURL? })
- * @param cache Map<cacheKey, payload> 由调用方持有
+ * @param cache Map<cacheKey, payload> 由调用方持有;本函数只读缓存,成功结果由有权提交的调用方写回
  * @param inflight Map<cacheKey, Promise> 去重
  * @param force true 时绕过 TTL 缓存强制探测(后台轮与手动刷新用)
  */
@@ -104,7 +104,6 @@ export async function probeKey(ctx, record, key, profile, cache, inflight, force
         ...(result.planTier !== undefined ? { planTier: result.planTier } : {}),
         windows: result.windows,
       })
-      cache.set(cacheKey, payload)
       return payload
     } catch (error) {
       // 错误消息会进 HTTP 响应与落盘快照:脱掉密钥片段并截断,
@@ -123,6 +122,8 @@ export async function probeKey(ctx, record, key, profile, cache, inflight, force
   try {
     return await query
   } finally {
-    inflight.delete(cacheKey)
+    // 恢复备份会主动清空在途表以废弃旧凭据的 Promise;旧 Promise 稍后结束时,
+    // 只有它仍是当前登记项才能删除,避免误删同 key 的新代次请求。
+    if (inflight.get(cacheKey) === query) inflight.delete(cacheKey)
   }
 }
