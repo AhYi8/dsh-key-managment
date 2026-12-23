@@ -204,7 +204,7 @@ export const magpieAdapter = {
         // success.
         const healthy = cards.filter(card => card.error === undefined);
         if (healthy.length === 0) {
-            throw new QuotaQueryError('http', cards[0]?.error ?? 'every card failed to read');
+            throw new QuotaQueryError('http', cards[0]?.error ?? 'every card failed to read', { reason: 'provider-error' });
         }
         // Scope to the asking model's provider when the prefix names a card
         // the report actually holds; otherwise (group, bare id, provider
@@ -281,9 +281,11 @@ export class MagpieDetector {
     static MISS_TTL_MS = 2 * 60_000;
     /**
      * Whether the base URL answers magpie's hello.
-     * @param input - the base URL (undefined reads the default gateway),
-     * the transport, and the optional gateway key (a shared gateway on
-     * another machine requires it; the loopback one does not mind).
+     * Credentials are never sent on the hello probe so an unverified endpoint
+     * cannot receive an API key before identifying itself as magpie; keys are
+     * attached only when querying the matched gateway's quota endpoint.
+     * @param input - the base URL (undefined reads the default gateway) and
+     * the transport. `apiKey` is retained for caller compatibility but ignored.
      */
     async detect(input) {
         const base = magpieBaseOf(input.baseUrl);
@@ -291,9 +293,6 @@ export class MagpieDetector {
         const ttl = cached?.hit === true ? MagpieDetector.HIT_TTL_MS : MagpieDetector.MISS_TTL_MS;
         if (cached !== undefined && this.#now() - cached.at < ttl)
             return cached.hit;
-        const headers = {};
-        if (input.apiKey !== undefined && input.apiKey !== '')
-            headers.authorization = `Bearer ${input.apiKey}`;
         let hit = false;
         try {
             const body = await fetchJson({
@@ -301,7 +300,7 @@ export class MagpieDetector {
                 apiKey: '',
                 fetchFn: input.fetchFn,
                 ...(input.signal !== undefined ? { signal: input.signal } : {}),
-            }, base, headers);
+            }, base, {});
             hit = typeof body === 'object' && body !== null
                 && body.name === 'magpie';
         }
@@ -312,4 +311,3 @@ export class MagpieDetector {
         return hit;
     }
 }
-//# sourceMappingURL=magpie.js.map

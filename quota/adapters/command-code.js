@@ -120,7 +120,13 @@ export const commandCodeAdapter = {
                 throw error;
         }
         const orgParams = orgId !== undefined ? { orgId } : {};
-        const creditsBody = objectOf(await fetchJson(ctx, alphaUrl('/alpha/billing/credits', orgParams), { authorization }));
+        const [creditsResult, subscriptionResult] = await Promise.allSettled([
+            fetchJson(ctx, alphaUrl('/alpha/billing/credits', orgParams), { authorization }),
+            fetchJson(ctx, alphaUrl('/alpha/billing/subscriptions', orgParams), { authorization }),
+        ]);
+        if (creditsResult.status === 'rejected')
+            throw creditsResult.reason;
+        const creditsBody = objectOf(creditsResult.value);
         const credits = objectOf(creditsBody?.credits);
         if (credits === undefined) {
             throw new QuotaQueryError('parse', 'missing "credits" object');
@@ -138,7 +144,9 @@ export const commandCodeAdapter = {
             if (weekly !== undefined)
                 windows.push(weekly);
         }
-        const subscription = subscriptionOf(await fetchJson(ctx, alphaUrl('/alpha/billing/subscriptions', orgParams), { authorization }));
+        if (subscriptionResult.status === 'rejected')
+            throw subscriptionResult.reason;
+        const subscription = subscriptionOf(subscriptionResult.value);
         // The monthly pool = what the period already spent + every credit
         // balance left; no plan-allowance table to go stale against new plans.
         const summaryParams = {
@@ -167,4 +175,3 @@ export const commandCodeAdapter = {
         };
     },
 };
-//# sourceMappingURL=command-code.js.map

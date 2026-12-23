@@ -137,6 +137,13 @@ export function newProviderRecord(provider, displayName, settingsNs, keyRef) {
  * 卡片)同样产出余额窗口,同样没有重置时间:漏掉它们会让额度归零的密钥
  * 既不可轮换也不参与探测,充值后要干等到 30 天冷却结束。
  *
+ * 移植自上游的硅基流动、Ollama Cloud、Moonshot 余额、智谱余额、小米 MiMo、
+ * StepFun、Sub2API、New API 同样会产出 tier='balance' 窗口(部分渠道在
+ * 套餐窗口之外附带钱包余额),按同一语义处理。其中 mimo/sub2api/ollama-cloud
+ * 是"同一适配器可能产出余额或套餐窗口"的双形态渠道:按适配器 id 无法同步
+ * 区分当前密钥模式,这里按"可能为余额型"默认放行限流中探测,保证充值/额度
+ * 重置后的恢复通道不被 30 天冷却冻住;代价是套餐模式遇到 429 时会多探几轮。
+ *
  * deepseek-account 也产余额窗口,但它是账号登录型(usesApiKey=false,无
  * apiKeyEnv):scan() 阶段就被排除,永远进不了密钥池。清单里保留它是为了
  * 让"产出余额窗口的适配器"这一集合保持完整——真被纳管时它会恒报
@@ -151,6 +158,14 @@ export const BALANCE_ADAPTER_IDS = Object.freeze([
   'deepseek-account',
   'openrouter-credits',
   'magpie-quotas',
+  'siliconflow-balance',
+  'ollama-cloud',
+  'moonshot-balance',
+  'zhipu-balance',
+  'mimo',
+  'stepfun',
+  'sub2api',
+  'new-api',
 ])
 
 /**
@@ -495,23 +510,45 @@ export function healthFromQuota(payload, prev, prevLevel, now, prevCooldown = 0,
   }
   if (payload.status === 'ok') {
     const windows = Array.isArray(payload.windows) ? payload.windows : []
-    // 余额型窗口(DeepSeek 官方 /user/balance):官方没有百分比和重置时间,
-    // is_available=false 或余额 ≤0(含透支)都视为不可用。不判限流的话,
-    // 轮换会把余额为 0 的密钥当有效密钥选中,切过去只会拿到 402。
-    const overdrawn = windows.find(w => w?.tier === 'balance' && (
-      w.available === false || (typeof w.remainingValue === 'number' && w.remainingValue <= 0)))
-    if (overdrawn !== undefined) {
-      // 余额没有重置时间,给固定 30 天冷却;轮换跳过但探测继续调度,
-      // 充值后的下一轮探测会判 ok 恢复参选。
-      // 已处于余额冷却中时不续期:settleKeyHealth 把 cooldownUntil 变化
-      // 视为"状态变了",每轮探测都推到 now+30 天会让热路径每轮全量落盘,
-      // 白白磨损磁盘。截止时间只在首次判定或从 ok 跌回时写入。
-      //
-      // 判据只用"仍在同一段冷却里"(截止时间还没到),不看 prevReason:
-      // 标记是展示字段,旧状态文件、手改、快照异常都可能把它清空,一清空
-      // 就会退化成"每轮续期"——冷却永远滚不到头,还每轮触发落盘。
-      // 上一轮若是 429 退避,它带 level>0,由下面 level 归零的判定兜住:
-      // level 一变化就会覆盖 cooldownUntil,不会被误当成余额冷却保留。
+    // 金额型窗口:余额钱包(tier='balance')或带总额度的金额窗口
+    // (remainingValue + maxValue,例如 ollama-cloud 的月度 allowance)。
+    // 一个账号可能同时返回多个钱包/额度窗口(ollama 月度额度 + 已购余额、
+    // sub2api 订阅窗口 + 钱包余额):必须整体判断是否还有可用额度,
+    // 不能让单个 0 值窗口否定其他仍有钱的钱包,否则可用密钥会被误判 30 天冷却。
+    const isAmountWindow = w => w?.tier === 'balance'
+      || (typeof w?.remainingValue === 'number' && typeof w?.maxValue === 'number' && w.maxValue > 0)
+    const windowUsable = w => {
+      if (w === null || typeof w !== 'object') return false
+      if (w.available === false) return false
+      // 百分比字段存在时优先采信:usedPercent=100 即使金额字段异常为正也视为耗尽。
+      if (typeof w.usedPercent === 'number' && Number.isFinite(w.usedPercent) && w.usedPercent >= 100) return false
+      if (typeof w.remainingPercent === 'number' && Number.isFinite(w.remainingPercent) && w.remainingPercent <= 0) return false
+      if (typeof w.remainingValue === 'number' && Number.isFinite(w.remainingValue)) return w.remainingValue > 0
+      if (typeof w.remainingPercent === 'number' && Number.isFinite(w.remainingPercent)) return w.remainingPercent > 0
+      if (typeof w.usedPercent === 'number' && Number.isFinite(w.usedPercent)) return w.usedPercent < 100
+      return false
+    }
+    const amountWindows = windows.filter(isAmountWindow)
+    const hasUsableAmount = amountWindows.some(w => windowUsable(w)
+      && typeof w.remainingValue === 'number' && w.remainingValue > 0)
+    const hasUsableNonAmount = windows.some(w => !isAmountWindow(w) && windowUsable(w))
+    const amountDepleted = amountWindows.length > 0 && !hasUsableAmount && !hasUsableNonAmount
+    const depletedBalance = windows.some(w => w?.tier === 'balance' && (
+      w.available === false || (typeof w.remainingValue === 'number' && Number.isFinite(w.remainingValue) && w.remainingValue <= 0)))
+    // 官方 is_available=false 是对该余额渠道的权威否定,不允许被其他窗口的数值抵消。
+    const explicitlyUnavailable = windows.some(w => w?.tier === 'balance' && w.available === false)
+    // 余额钱包全部为 0(且没有任何其他可用窗口):固定 30 天冷却;
+    // 轮换跳过但探测继续调度,充值后的下一轮探测会判 ok 恢复参选。
+    // 已处于余额冷却中时不续期:settleKeyHealth 把 cooldownUntil 变化
+    // 视为"状态变了",每轮探测都推到 now+30 天会让热路径每轮全量落盘,
+    // 白白磨损磁盘。截止时间只在首次判定或从 ok 跌回时写入。
+    //
+    // 判据只用"仍在同一段冷却里"(截止时间还没到),不看 prevReason:
+    // 标记是展示字段,旧状态文件、手改、快照异常都可能把它清空,一清空
+    // 就会退化成"每轮续期"——冷却永远滚不到头,还每轮触发落盘。
+    // 上一轮若是 429 退避,它带 level>0,由下面 level 归零的判定兜住:
+    // level 一变化就会覆盖 cooldownUntil,不会被误当成余额冷却保留。
+    if (explicitlyUnavailable || (amountDepleted && depletedBalance)) {
       const keepCooldown = prev === 'limited' && prevCooldown > now && (prevLevel ?? 0) === 0
       return {
         health: 'limited',
@@ -520,10 +557,21 @@ export function healthFromQuota(payload, prev, prevLevel, now, prevCooldown = 0,
         cooldownReason: BALANCE_COOLDOWN_REASON,
       }
     }
-    const exhausted = windows.filter(w => typeof w.usedPercent === 'number' && w.usedPercent >= 100)
+    // 百分比窗口的时间配额相互独立:任一窗口已用 100%(或剩余 0)即限流,
+    // 冷却到最早重置时间。金额型窗口已在上面的整体可用性判定中处理,不在这里重复。
+    const exhausted = windows.filter(w => !isAmountWindow(w) && (
+      (typeof w.usedPercent === 'number' && w.usedPercent >= 100)
+      || (typeof w.remainingPercent === 'number' && w.remainingPercent <= 0)))
     if (exhausted.length > 0) {
       // 冷却到最早重置的耗尽窗口;缺重置时间则退避 10 分钟。
       const resets = exhausted.map(w => w.resetAt).filter(v => typeof v === 'number' && v > now)
+      const cooldownUntil = resets.length > 0 ? Math.min(...resets) : now + QUOTA_COOLDOWN_MS
+      return { health: 'limited', cooldownUntil, level: 0, cooldownReason: '' }
+    }
+    // 只有带总额度的金额窗口(ollama 月度 allowance)且全部耗尽、没有余额钱包可兜底时,
+    // 冷却到最早的重置时间;缺重置时间退避 10 分钟。
+    if (amountDepleted) {
+      const resets = amountWindows.map(w => w?.resetAt).filter(v => typeof v === 'number' && v > now)
       const cooldownUntil = resets.length > 0 ? Math.min(...resets) : now + QUOTA_COOLDOWN_MS
       return { health: 'limited', cooldownUntil, level: 0, cooldownReason: '' }
     }

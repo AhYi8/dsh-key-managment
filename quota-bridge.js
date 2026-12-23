@@ -18,6 +18,14 @@ const QUERY_TIMEOUT_MS = 10_000
 /** AbortSignal.timeout 的上界。超过 2^31-1 时 Node 不抛错,只把超时静默
  * 截成 1 毫秒——那会让每一把好密钥都立刻 abort 并被标成异常,比抛错更难查。 */
 const MAX_TIMEOUT_MS = 2 ** 31 - 1
+/** 上游新增的错误原因枚举白名单:只透传已知值,第三方异常形状不能污染负载。 */
+const QUOTA_ERROR_REASONS = new Set([
+  'missing-credential', 'signed-out', 'unauthorized', 'forbidden', 'rate-limited',
+  'endpoint-not-found', 'server-error', 'provider-error', 'timeout', 'unreachable',
+  'account-service-failed', 'invalid-json', 'unexpected-shape', 'internal',
+])
+/** providerCode 可能被上游回显任意文本:与 message 同样脱敏并限制长度。 */
+const MAX_PROVIDER_CODE_LENGTH = 80
 
 /** 探测结果负载的公共壳。 */
 function payloadOf(status, extra = {}) {
@@ -109,12 +117,35 @@ export async function probeKey(ctx, record, key, profile, cache, inflight, force
       // 错误消息会进 HTTP 响应与落盘快照:脱掉密钥片段并截断,
       // 不让第三方适配器的原文成为泄露通道(审查 P2-4)。
       const message = redactSecret(error?.message ?? String(error), apiKey).slice(0, 300)
+      // 上游 12 月新增的细化故障字段(reason/httpStatus/providerCode)随负载
+      // 透传,供排查与后续提示使用;老负载没有这些字段时保持原形状。
+      // 第三方返回的任何字符串都按不可信输入处理:reason 白名单、status 整数范围、
+      // providerCode 脱敏 + 截断,避免它绕过 message 的泄露防线。
+      const reason = typeof error?.reason === 'string' && QUOTA_ERROR_REASONS.has(error.reason)
+        ? error.reason
+        : undefined
+      const httpStatus = Number.isInteger(error?.httpStatus) && error.httpStatus > 0 && error.httpStatus < 1000
+        ? error.httpStatus
+        : undefined
+      const rawCode = error?.providerCode
+      const providerCode = typeof rawCode === 'number' && Number.isFinite(rawCode)
+        ? rawCode
+        : typeof rawCode === 'string' && rawCode !== ''
+          ? redactSecret(rawCode, apiKey).slice(0, MAX_PROVIDER_CODE_LENGTH)
+          : undefined
+      const errorPayload = error instanceof QuotaQueryError
+        ? {
+            kind: error.kind,
+            message,
+            ...(reason !== undefined ? { reason } : {}),
+            ...(httpStatus !== undefined ? { httpStatus } : {}),
+            ...(providerCode !== undefined ? { providerCode } : {}),
+          }
+        : { kind: 'parse', message }
       return payloadOf('error', {
         provider: record.provider,
         keyId: key.id,
-        ...(error instanceof QuotaQueryError
-          ? { error: { kind: error.kind, message } }
-          : { error: { kind: 'parse', message } }),
+        error: errorPayload,
       })
     }
   })()

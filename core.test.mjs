@@ -454,6 +454,77 @@ test('healthFromQuota:余额型窗口按官方可用性与余额判定', async (
     'ok', 0, now).health, 'ok')
 })
 
+test('healthFromQuota:混合钱包/月度额度按整体可用性判定,单个 0 值不误伤', async () => {
+  const { healthFromQuota } = await import('./core.js')
+  const now = 1_000_000
+  // ollama-cloud 真实形状:月度 allowance 还有 72.5/100,已购余额为 0 → 仍可用。
+  const monthlyPlusZeroPurchased = {
+    status: 'ok',
+    windows: [
+      { tier: 'monthly', remainingValue: 72.5, maxValue: 100, unit: 'usd', resetAt: now + 86_400_000 },
+      { tier: 'balance', remainingValue: 0, unit: 'usd' },
+    ],
+  }
+  assert.equal(healthFromQuota(monthlyPlusZeroPurchased, 'ok', 0, now).health, 'ok')
+
+  // 反向:月度 allowance 归零,但已购余额还有 25 美元 → 仍可用。
+  const zeroMonthlyPlusPurchased = {
+    status: 'ok',
+    windows: [
+      { tier: 'monthly', remainingValue: 0, maxValue: 100, unit: 'usd', resetAt: now + 86_400_000 },
+      { tier: 'balance', remainingValue: 25, unit: 'usd' },
+    ],
+  }
+  assert.equal(healthFromQuota(zeroMonthlyPlusPurchased, 'ok', 0, now).health, 'ok')
+
+  // 两者都归零 → 限流;有余额钱包归零时沿用 30 天余额冷却标记。
+  const bothZero = {
+    status: 'ok',
+    windows: [
+      { tier: 'monthly', remainingValue: 0, maxValue: 100, unit: 'usd', resetAt: now + 86_400_000 },
+      { tier: 'balance', remainingValue: 0, unit: 'usd' },
+    ],
+  }
+  const depleted = healthFromQuota(bothZero, 'ok', 0, now)
+  assert.equal(depleted.health, 'limited')
+  assert.equal(depleted.cooldownReason, BALANCE_COOLDOWN_REASON)
+  assert.equal(depleted.cooldownUntil, now + BALANCE_COOLDOWN_MS)
+
+  // 只有月度 allowance 且归零:冷却到重置时间,不是 30 天。
+  const monthlyOnlyZero = {
+    status: 'ok',
+    windows: [{ tier: 'monthly', remainingValue: 0, maxValue: 100, unit: 'usd', resetAt: now + 86_400_000 }],
+  }
+  const monthlyVerdict = healthFromQuota(monthlyOnlyZero, 'ok', 0, now)
+  assert.equal(monthlyVerdict.health, 'limited')
+  assert.equal(monthlyVerdict.cooldownUntil, now + 86_400_000)
+  assert.equal(monthlyVerdict.cooldownReason, '')
+
+  // sub2api:套餐窗口还有剩余时,钱包余额为 0 不应把密钥判成余额不足。
+  assert.equal(healthFromQuota({
+    status: 'ok',
+    windows: [
+      { tier: 'five_hour', usedPercent: 30 },
+      { tier: 'balance', remainingValue: 0, unit: 'usd' },
+    ],
+  }, 'ok', 0, now).health, 'ok')
+  // 百分比套餐窗口耗尽仍按时间配额限流,即使钱包还有钱。
+  const percentExhausted = healthFromQuota({
+    status: 'ok',
+    windows: [
+      { tier: 'five_hour', usedPercent: 100, resetAt: now + 60_000 },
+      { tier: 'balance', remainingValue: 25, unit: 'usd' },
+    ],
+  }, 'ok', 0, now)
+  assert.equal(percentExhausted.health, 'limited')
+  assert.equal(percentExhausted.cooldownUntil, now + 60_000)
+  // new-api 带比例的余额窗口:usedPercent=100 时即便金额字段异常为正也判限流。
+  assert.equal(healthFromQuota({
+    status: 'ok',
+    windows: [{ tier: 'balance', remainingValue: 5, maxValue: 20, usedPercent: 100, unit: 'usd' }],
+  }, 'ok', 0, now).health, 'limited')
+})
+
 test('healthFromQuota:探测失败时保留原冷却时间与退避级别', async () => {
   const { healthFromQuota } = await import('./core.js')
   const now = 1_000_000
@@ -1215,18 +1286,59 @@ test('BALANCE_ADAPTER_IDS 与真实产出 balance 窗口的适配器集合一致
   // 只看窗口 tier。用源码字符串断言会被 import 语句骗过(标识符在 import 里
   // 出现过就通过),必须真跑一遍 query()。
   const { QUOTA_ADAPTERS } = await import('./quota/registry.js')
-  // 每个适配器一份最小可用响应,只关心 windows 里有没有 balance。
+  // 每个适配器一份真正能被解析成功的最小响应(不能靠抛错跳过,否则测试对
+  // "它不产出余额窗口"没有任何证明力)。只关心 windows 里有没有 balance。
   const fixtures = {
-    'zhipu-coding-plan': { code: 200, data: { limits: [] } },
-    'kimi-coding-plan': { data: {} },
-    'minimax-coding-plan': { base_resp: { status_code: 0 }, model_remains: [] },
-    'opencode-go': {},
-    'command-code': {},
+    'zhipu-coding-plan': {
+      success: true,
+      data: {
+        level: 'lite',
+        limits: [{
+          type: 'CREDIT_LIMIT', unit: 3, number: 5,
+          usage: 1000, remaining: 0, currentValue: 1000, nextResetTime: 1_800_000_000_000,
+        }],
+      },
+    },
+    'kimi-coding-plan': { usages: { limit_5h: { used_ratio: 0.1 } } },
+    'minimax-coding-plan': {
+      base_resp: { status_code: 0 },
+      model_remains: [{
+        model_name: 'general',
+        current_interval_status: 1,
+        current_interval_remaining_percent: 90,
+        current_weekly_status: 3,
+        current_weekly_remaining_percent: 100,
+      }],
+    },
+    'opencode-go': { usage: { rolling: { percent: 10 } } },
+    'command-code': {
+      credits: { monthlyCredits: 100, purchasedCredits: 0, freeCredits: 0 },
+      totalCost: 50,
+      data: { planId: 'individual-pro' },
+    },
     'deepseek-account': {},
     'deepseek-balance': { is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '1.00' }] },
     'openrouter-credits': { data: { total_credits: 10, total_usage: 1 } },
     // magpie 只认 data 数组里的卡片;kind='balance' 的卡片才产余额窗口。
     'magpie-quotas': { data: [{ provider: 'p1', kind: 'balance', balance: '¥356.81' }] },
+    // 以下为 2026-12 移植的上游新增适配器:能产出 balance 窗口的必须登记进
+    // BALANCE_ADAPTER_IDS,否则余额耗尽后不会继续参与探测、充值也无法自动恢复。
+    'siliconflow-balance': { data: { totalBalance: '1.00' } },
+    'ollama-cloud': { included: { balance_usd: 1 } },
+    'moonshot-balance': { data: { available_balance: '1.00' } },
+    'zhipu-balance': { data: { availableBalance: '1.00' } },
+    'mimo': { data: { balance: '1.00' } },
+    'stepfun': { balance: '1.00' },
+    // 中转型适配器必须带 baseUrl;给它们各一份最小可用响应。
+    'sub2api': { provider: 'sub2api', baseUrl: 'https://relay.example.com/v1', body: { balance: 1 } },
+    'new-api': {
+      provider: 'newapi',
+      baseUrl: 'https://relay.example.com/v1',
+      body: { data: { total_available: 500_000 } },
+    },
+    // 以下两个只产出百分比窗口,不算余额型;提供可成功解析的完整响应。
+    'cline-pass': { success: true, data: { limits: [{ type: 'five_hour', percentUsed: 10 }] } },
+    'openkodo-plan': { api_version: 1, window_5h_used_pct: 10 },
   }
   const producesBalance = []
   for (const adapter of QUOTA_ADAPTERS) {
@@ -1243,24 +1355,23 @@ test('BALANCE_ADAPTER_IDS 与真实产出 balance 窗口的适配器集合一致
       }
       continue
     }
-    const body = fixtures[adapter.id]
+    const fixture = fixtures[adapter.id]
     // 新适配器必须补 fixture:漏了就让本测试红,逼作者表态它算不算余额型。
-    assert.notEqual(body, undefined, `适配器 ${adapter.id} 缺少测试响应体`)
+    assert.notEqual(fixture, undefined, `适配器 ${adapter.id} 缺少测试响应体`)
+    const body = fixture.body ?? fixture
     let result
     try {
       result = await adapter.query({
-        provider: 'test',
-        baseUrl: '',
+        provider: fixture.provider ?? 'test',
+        baseUrl: fixture.baseUrl ?? '',
         apiKey: 'k',
         fetchFn: async () => ({ ok: true, status: 200, json: async () => body }),
       })
-    } catch {
-      // 响应体不足以跑通 query 的适配器(形状不匹配)不会产出余额窗口,
-      // 视为非余额型:这类适配器的 payload 走 error/unsupported,不进
-      // healthFromQuota 的余额分支。
-      continue
+    } catch (error) {
+      assert.fail(`适配器 ${adapter.id} 的测试夹具应能成功解析,实际抛错: ${error?.message ?? error}`)
     }
     const windows = Array.isArray(result?.windows) ? result.windows : []
+    assert.ok(windows.length > 0, `适配器 ${adapter.id} 应返回至少一个窗口`)
     if (windows.some(window => window?.tier === 'balance')) producesBalance.push(adapter.id)
   }
   // 集合相等:漏登记会让该渠道的余额密钥既不可轮换也不参与探测;

@@ -588,36 +588,94 @@ window.__ModuleLoader__.load({
       return createPortal(node, document.body)
     }
 
-    /** 从探测负载读已用百分比(0-100);兼容 usedPercent 与 remainingPercent。 */
-    function usedPercentOf(payload) {
-      if (payload?.status !== 'ok' || !Array.isArray(payload.windows) || payload.windows.length === 0) {
-        return undefined
+    /**
+     * 单窗口展示模型(纯函数):把不同供应商的字段统一成
+     * ratio(剩余百分比 0-100)、amount(剩余金额)、empty(不可用)等语义。
+     *
+     * - usedPercent 是已用比例,取反成剩余;remainingPercent 本身就是剩余。
+     * - 带 maxValue 的金额窗口(ollama-cloud 月度 allowance)按剩余/总额度换算,
+     *   不能当成"纯余额"画满圈。
+     * - tier='balance' 但带 maxValue/usedPercent(new-api)同样保留比例与重置时间。
+     * - 纯余额指 tier='balance' 且没有可计算比例的窗口(deepseek 官方余额等),
+     *   这类窗口没有总量分母,才用整圈与金额状态展示。
+     */
+    function windowDisplayOf(win) {
+      if (win === null || typeof win !== 'object') {
+        return {
+          name: undefined, ratio: undefined, amount: undefined, empty: false,
+          pureBalance: false, amountLike: false, usable: false, resetAt: undefined,
+        }
       }
-      // 局部变量不要叫 window:会遮蔽全局 window 对象,后续改动极易踩坑。
-      const win = payload.windows[0]
-      if (typeof win.usedPercent === 'number') return Math.min(100, Math.max(0, win.usedPercent))
-      if (typeof win.remainingPercent === 'number') {
-        return Math.min(100, Math.max(0, 100 - win.remainingPercent))
+      let ratio
+      if (typeof win.usedPercent === 'number' && Number.isFinite(win.usedPercent)) {
+        ratio = 100 - win.usedPercent
+      } else if (typeof win.remainingPercent === 'number' && Number.isFinite(win.remainingPercent)) {
+        ratio = win.remainingPercent
+      } else if (typeof win.remainingValue === 'number' && typeof win.maxValue === 'number'
+        && Number.isFinite(win.remainingValue) && Number.isFinite(win.maxValue) && win.maxValue > 0) {
+        ratio = (win.remainingValue / win.maxValue) * 100
       }
-      return undefined
-    }
-
-    /** 从探测负载读"剩余百分比"(0-100);适配器报的是已用,取反展示。 */
-    function remainingPercentOf(payload) {
-      const used = usedPercentOf(payload)
-      return used === undefined ? undefined : 100 - used
+      if (ratio !== undefined) ratio = Math.min(100, Math.max(0, ratio))
+      const amount = typeof win.remainingValue === 'number' && Number.isFinite(win.remainingValue)
+        ? { value: win.remainingValue, unit: win.unit }
+        : undefined
+      const amountLike = win.tier === 'balance' || amount !== undefined
+      const pureBalance = win.tier === 'balance' && amount !== undefined && ratio === undefined
+      const empty = win.available === false
+        || (amount !== undefined && amount.value <= 0)
+        || (ratio !== undefined && ratio <= 0)
+      const usable = !empty && (ratio !== undefined || amount !== undefined)
+      return {
+        name: typeof win.name === 'string' && win.name !== '' ? win.name : undefined,
+        ratio,
+        amount,
+        empty,
+        pureBalance,
+        amountLike,
+        usable,
+        resetAt: typeof win.resetAt === 'number' && Number.isFinite(win.resetAt) ? win.resetAt : undefined,
+      }
     }
 
     /**
-     * 读余额型窗口(DeepSeek 官方 /user/balance):返回金额与官方可用性。
-     * 这类窗口没有百分比,不能套用 usedPercent/remainingPercent 的展示逻辑。
+     * 一次探测负载的展示模型:圆环与明细共用同一个"主窗口"选择,
+     * 避免旧实现里 usedPercentOf 看首窗口、balanceWindowOf 看余额窗口导致的分裂。
+     *
+     * 主窗口优先级:
+     * 1. 非金额型百分比窗口已耗尽(健康判定会 limited):优先展示该受限窗口(红色 0%);
+     * 2. 仍有剩余的套餐/带额度金额窗口(如 ollama 月度 allowance);
+     * 3. 仍有剩余的余额窗口(如月度额度为 0 但已购余额还有钱);
+     * 4. 只有名称、没有数值的成功窗口(如 new-api Unlimited);
+     * 5. 全部耗尽时退回第一个可计算比例/金额的窗口,不伪造绿色满圈。
+     */
+    function quotaDisplayOf(payload) {
+      if (payload?.status !== 'ok' || !Array.isArray(payload.windows)) return undefined
+      const windows = payload.windows.map((win, index) => ({
+        ...windowDisplayOf(win), raw: win, index,
+      }))
+      const limiting = windows.find(d => !d.amountLike && d.ratio !== undefined && d.ratio <= 0)
+      const primary = limiting
+        ?? windows.find(d => d.usable && !d.pureBalance && d.ratio !== undefined)
+        ?? windows.find(d => d.usable && d.amount !== undefined)
+        ?? windows.find(d => d.ratio === undefined && d.amount === undefined && d.name !== undefined)
+        ?? windows.find(d => !d.pureBalance && d.ratio !== undefined)
+        ?? windows.find(d => d.ratio !== undefined || d.amount !== undefined)
+        ?? windows[0]
+      return { windows, primary }
+    }
+
+    /**
+     * 行内余额标签用的金额窗口:优先仍未耗尽的金额窗口,全部耗尽才取第一个。
+     * 混合场景(ollama 月度额度 + 已购余额)下,不能让 0 的补充余额盖过
+     * 仍有额度的月度窗口,也不能在月度归零但已购余额仍有钱时显示余额不足。
      */
     function balanceWindowOf(payload) {
-      if (payload?.status !== 'ok' || !Array.isArray(payload.windows)) return undefined
-      const win = payload.windows.find(item => item?.tier === 'balance'
-        && typeof item.remainingValue === 'number')
-      if (win === undefined) return undefined
-      return { value: win.remainingValue, unit: win.unit, available: win.available }
+      const display = quotaDisplayOf(payload)
+      if (display === undefined) return undefined
+      const amounts = display.windows.filter(d => d.amount !== undefined)
+      const chosen = amounts.find(d => !d.empty) ?? amounts[0]
+      if (chosen === undefined) return undefined
+      return { value: chosen.amount.value, unit: chosen.amount.unit, available: chosen.raw?.available }
     }
 
     /** 余额是否已不可用:官方 is_available=false,或余额 ≤0(含透支)。 */
@@ -720,29 +778,44 @@ window.__ModuleLoader__.load({
       // 关闭逻辑交给 Popover:弹层已 portal 到 body,不再在 wrapRef 子树内,
       // 这里再挂一份 outside 监听会把"点弹层内部"误判成外部点击而立刻关闭。
       const payload = props.payload
-      const balance = balanceWindowOf(payload)
-      const balanceEmpty = isBalanceEmpty(balance)
+      const display = quotaDisplayOf(payload)
+      const primary = display?.primary
       // 展示语义与 token-usage 一致:环与数字都是"剩余额度"。
-      // 余额型窗口没有百分比,环改为金额状态,不能画成 100% 误导用户。
-      const remaining = balance === undefined ? remainingPercentOf(payload) : undefined
+      // 只有纯余额(没有总量分母)才画金额整圈;带 maxValue/usedPercent 的窗口
+      // (ollama 月度 allowance、new-api 余额)按比例画环,不伪造满圈。
+      const balance = primary !== undefined && primary.pureBalance ? primary.amount : undefined
+      const balanceEmpty = balance !== undefined && primary.empty
+      const remaining = primary?.ratio
       const remainingRatio = remaining !== undefined ? remaining / 100 : undefined
       const radius = 7
       const circumference = 2 * Math.PI * radius
-      const color = balance !== undefined
-        ? (balanceEmpty ? STATUS_COLOR.error : STATUS_COLOR.success)
-        : remainingColor(remaining)
+      const color = remaining !== undefined
+        ? remainingColor(remaining)
+        : balance !== undefined
+          ? (balanceEmpty ? STATUS_COLOR.error : STATUS_COLOR.success)
+          : 'var(--dsw-alias-label-tertiary)'
       const amountText = balance === undefined ? undefined : formatAmount(balance.value, balance.unit)
+      // 成功但没有数值比例的窗口(new-api Unlimited)也要有明确标识,不能回落成"加载中"。
+      const ringText = remaining !== undefined
+        ? String(Math.round(remaining))
+        : balance !== undefined
+          ? (balanceEmpty ? '!' : (balance.unit === 'usd' ? '$' : '¥'))
+          : primary?.name !== undefined
+            ? (/unlimited/i.test(primary.name) ? '∞' : '…')
+            : null
       const title = payload === undefined
         ? props.t('quotaLoading')
-        : balance !== undefined
-          ? (balanceEmpty ? props.t('quotaBalanceEmpty') : `${props.t('quota')} ${amountText}`)
-          : payload.status === 'ok' && remaining !== undefined
-            ? `${props.t('quotaRemaining')} ${Math.round(remaining)}%`
-            : payload.status === 'unsupported'
-              ? props.t('quotaUnsupported')
-              : payload.status === 'error'
-                ? `${props.t('quotaError')}: ${payload.error?.message ?? ''}`
-                : props.t('quotaLoading')
+        : payload.status === 'ok'
+          ? balance !== undefined
+            ? (balanceEmpty ? props.t('quotaBalanceEmpty') : `${props.t('quota')} ${amountText}`)
+            : remaining !== undefined
+              ? `${props.t('quotaRemaining')} ${Math.round(remaining)}%`
+              : primary?.name ?? props.t('quota')
+          : payload.status === 'unsupported'
+            ? props.t('quotaUnsupported')
+            : payload.status === 'error'
+              ? `${props.t('quotaError')}: ${payload.error?.message ?? ''}`
+              : props.t('quotaLoading')
       return h('div', { ref: wrapRef, style: { position: 'relative', display: 'inline-flex', flex: 'none' } },
         h('button', {
           onClick: () => setOpen(value => !value),
@@ -767,8 +840,8 @@ window.__ModuleLoader__.load({
             // 主题令牌必须走 style:SVG 演示属性不解析 var(),写在属性上会失效。
             style: { stroke: 'var(--dsw-alias-border-l2)' },
             strokeWidth: 2.5,
-            // 余额不可用时用虚线,与错误态一致,提示"不是百分比进度"。
-            strokeDasharray: payload?.status === 'error' || (balance !== undefined && balanceEmpty) ? '2 3' : undefined,
+            // 余额不可用或窗口耗尽时用虚线,与错误态一致,提示"不是可用进度"。
+            strokeDasharray: payload?.status === 'error' || primary?.empty === true ? '2 3' : undefined,
           }),
           // 余额型窗口画整圈表示"已充值";颜色只区分可用(绿)/不足(红),
           // 金额本身在 title 与明细弹层里给出。
@@ -787,22 +860,18 @@ window.__ModuleLoader__.load({
             strokeDasharray: `${remainingRatio * circumference} ${circumference}`,
             transform: 'rotate(-90 9 9)',
           }) : null,
-          remaining !== undefined
+          ringText !== null
             ? h('text', {
               x: 9, y: 9, textAnchor: 'middle', dominantBaseline: 'central',
-              fontSize: 5.5, style: { fill: color },
-            }, String(Math.round(remaining)))
-            : balance !== undefined
+              fontSize: remaining !== undefined ? 5.5 : (balance !== undefined ? 7 : 9),
+              style: { fill: color },
+            }, ringText)
+            : payload?.status === 'unsupported'
               ? h('text', {
                 x: 9, y: 9, textAnchor: 'middle', dominantBaseline: 'central',
-                fontSize: 7, style: { fill: color },
-              }, balanceEmpty ? '!' : (balance.unit === 'usd' ? '$' : '¥'))
-              : payload?.status === 'unsupported'
-                ? h('text', {
-                  x: 9, y: 9, textAnchor: 'middle', dominantBaseline: 'central',
-                  fontSize: 8, style: { fill: 'var(--dsw-alias-label-tertiary)' },
-                }, '?')
-                : null,
+                fontSize: 8, style: { fill: 'var(--dsw-alias-label-tertiary)' },
+              }, '?')
+              : null,
         )),
         // tooltip 式明细弹层:列各窗口用量 + 立即刷新(纯图标)。
         // anchorRef 交给 Popover:弹层 portal 到 body 后要靠锚点实测坐标定位。
@@ -829,33 +898,36 @@ window.__ModuleLoader__.load({
           payload === undefined
             ? h('div', { style: { opacity: 0.7 } }, props.t('quotaLoading'))
             : payload.status === 'ok'
-              ? (payload.windows ?? []).map((win, index) => {
-                // 余额型窗口:展示金额与可用性,没有百分比条和重置时间。
-                if (win?.tier === 'balance') {
-                  const amount = typeof win.remainingValue === 'number'
-                    ? formatAmount(win.remainingValue, win.unit)
+              ? (display?.windows ?? []).map((entry) => {
+                const win = entry.raw
+                // 纯余额窗口(无总量分母):展示金额与可用性,没有百分比条和重置时间。
+                if (entry.pureBalance) {
+                  const amount = entry.amount !== undefined
+                    ? formatAmount(entry.amount.value, entry.amount.unit)
                     : '-'
-                  const empty = win.available === false
-                    || (typeof win.remainingValue === 'number' && win.remainingValue <= 0)
-                  return h('div', { key: `${win.tier}-${index}`, style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+                  return h('div', { key: `${win.tier}-${entry.index}`, style: { display: 'flex', flexDirection: 'column', gap: 3 } },
                     h('div', { style: { display: 'flex', justifyContent: 'space-between' } },
                       h('span', null, props.t('quota')),
-                      h('strong', { style: { color: empty ? STATUS_COLOR.error : STATUS_COLOR.success } }, amount)),
-                    empty ? h('div', { style: { opacity: 0.7 } }, props.t('quotaBalanceEmpty')) : null)
+                      h('strong', { style: { color: entry.empty ? STATUS_COLOR.error : STATUS_COLOR.success } }, amount)),
+                    entry.empty ? h('div', { style: { opacity: 0.7 } }, props.t('quotaBalanceEmpty')) : null)
                 }
-                const used = typeof win.usedPercent === 'number'
-                  ? win.usedPercent
-                  : typeof win.remainingPercent === 'number' ? win.remainingPercent : undefined
-                // 与环一致:展示剩余;usedPercent 是已用,取反。
-                const remaining = used === undefined
-                  ? undefined
-                  : typeof win.usedPercent === 'number' ? 100 - used : used
+                // 比例/金额统一走 windowDisplayOf 的截断结果,避免两套计算不一致。
+                const remaining = entry.ratio
+                const amountText = entry.amount !== undefined
+                  ? formatAmount(entry.amount.value, entry.amount.unit)
+                  : undefined
+                const windowLabel = entry.name !== undefined
+                  ? entry.name
+                  : (win?.tier === 'balance' ? props.t('quota') : tierLabel(win?.tier))
+                const labelText = remaining === undefined && entry.name !== undefined
+                  ? entry.name
+                  : `${windowLabel}${amountText !== undefined ? ` · ${amountText}` : ''} ${props.t('quotaRemaining')}`
                 const barColor = remainingColor(remaining)
-                return h('div', { key: win.tier ?? index, style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+                return h('div', { key: `${win?.tier ?? 'window'}-${win?.name ?? ''}-${entry.index}`, style: { display: 'flex', flexDirection: 'column', gap: 3 } },
                   h('div', { style: { display: 'flex', justifyContent: 'space-between' } },
-                    h('span', null, `${tierLabel(win.tier)} ${props.t('quotaRemaining')}`),
-                    h('strong', null, remaining === undefined ? '-' : `${Math.round(remaining)}%`)),
-                  h('div', {
+                    h('span', null, labelText),
+                    remaining !== undefined ? h('strong', null, `${Math.round(remaining)}%`) : null),
+                  remaining !== undefined ? h('div', {
                     style: {
                       height: 4, borderRadius: 2,
                       background: 'var(--dsw-alias-border-l2)',
@@ -864,11 +936,13 @@ window.__ModuleLoader__.load({
                   }, h('div', {
                     style: {
                       height: '100%',
-                      width: `${Math.min(100, remaining ?? 0)}%`,
+                      width: `${Math.min(100, remaining)}%`,
                       background: barColor,
                     },
-                  })),
-                  h('div', { style: { opacity: 0.6 } }, `${formatReset(win.resetAt)} ${props.t('resetSuffix')}`))
+                  })) : null,
+                  remaining !== undefined && entry.resetAt !== undefined && entry.resetAt > 0
+                    ? h('div', { style: { opacity: 0.6 } }, `${formatReset(entry.resetAt)} ${props.t('resetSuffix')}`)
+                    : null)
               })
               : h('div', { style: { opacity: 0.75 } },
                 payload.status === 'unsupported'

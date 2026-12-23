@@ -15,10 +15,21 @@
 /** A quota query failure with its normalized wire kind. */
 export class QuotaQueryError extends Error {
     kind;
-    constructor(kind, message) {
+    reason;
+    httpStatus;
+    providerCode;
+    credentialEnv;
+    constructor(kind, message, details) {
         super(message);
         this.kind = kind;
         this.name = 'QuotaQueryError';
+        if (details?.reason !== undefined)
+            this.reason = details.reason;
+        if (details?.httpStatus !== undefined)
+            this.httpStatus = details.httpStatus;
+        if (details?.providerCode !== undefined)
+            this.providerCode = details.providerCode;
+        if (details?.credentialEnv !== undefined)
+            this.credentialEnv = details.credentialEnv;
     }
 }
-//# sourceMappingURL=types.js.map

@@ -88,7 +88,7 @@ export const minimaxAdapter = {
             const statusCode = baseResp.status_code;
             if (typeof statusCode === 'number' && statusCode !== 0) {
                 const message = baseResp.status_msg;
-                throw new QuotaQueryError('http', typeof message === 'string' && message !== '' ? message : `status_code ${String(statusCode)}`);
+                throw new QuotaQueryError('http', typeof message === 'string' && message !== '' ? message : `status_code ${String(statusCode)}`, { reason: 'provider-error', providerCode: statusCode });
             }
         }
         const remains = record.model_remains;
@@ -133,4 +133,3 @@ export const minimaxAdapter = {
         return { windows };
     },
 };
-//# sourceMappingURL=minimax.js.map

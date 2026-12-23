@@ -127,6 +127,17 @@ function isInternational(input) {
 function quotaBase(input) {
     return isInternational(input) ? INTERNATIONAL_QUOTA_BASE : DOMESTIC_QUOTA_BASE;
 }
+/** 自定义路由的 baseUrl 路径是否明确指向 Coding Plan(/coding)。 */
+function hasCodingPath(baseUrl) {
+    if (typeof baseUrl !== 'string' || baseUrl === '')
+        return false;
+    try {
+        return new URL(baseUrl).pathname.toLowerCase().includes('/coding');
+    }
+    catch {
+        return false;
+    }
+}
 /** The Zhipu GLM coding-plan adapter: 5-hour + weekly windows. */
 export const zhipuAdapter = {
     id: 'zhipu-coding-plan',
@@ -136,11 +147,13 @@ export const zhipuAdapter = {
         if (input.provider === ROUTE_CODING_CN || input.provider === ROUTE_ZAI)
             return true;
         const host = hostOf(input.baseUrl);
-        // bigmodel.cn covers open.bigmodel.cn and the api subdomains; z.ai the
-        // international station. Host match is what catches user-declared
-        // routes pointing at the same endpoints under a custom name.
-        return host !== undefined
-            && (host === 'bigmodel.cn' || host.endsWith('.bigmodel.cn') || host === 'z.ai' || host.endsWith('.z.ai'));
+        if (host === undefined
+            || !(host === 'bigmodel.cn' || host.endsWith('.bigmodel.cn') || host === 'z.ai' || host.endsWith('.z.ai')))
+            return false;
+        // 同域名下既有 Coding Plan 又有标准按量 API:主机信号只在路径明确
+        // 包含 /coding 时认领,标准 /api/paas/v4 等交给排在后面的
+        // zhipu-balance;否则标准按量密钥会被错发到 coding 监控端点。
+        return hasCodingPath(input.baseUrl);
     },
     async query(ctx) {
         // No Bearer prefix — see the module note. The content-type and
@@ -158,7 +171,15 @@ export const zhipuAdapter = {
         // "msg" (the anonymous-auth envelope has this shape, for one).
         if (envelope.success === false) {
             const msg = typeof envelope.msg === 'string' && envelope.msg !== '' ? envelope.msg : 'unknown error';
-            throw new QuotaQueryError('http', `API error: ${msg}`);
+            const rawCode = envelope.code;
+            const code = (typeof rawCode === 'string' && rawCode !== '')
+                || (typeof rawCode === 'number' && Number.isFinite(rawCode))
+                ? rawCode
+                : undefined;
+            throw new QuotaQueryError('http', `API error: ${msg}`, {
+                reason: 'provider-error',
+                ...(code !== undefined ? { providerCode: code } : {}),
+            });
         }
         const data = envelope.data;
         if (typeof data !== 'object' || data === null) {

@@ -18,7 +18,7 @@
  *
  * @module token-usage/quota/adapters/deepseek-account
  */
-import { amountOf } from "../http.js";
+import { amountOf, isAbortOrTimeoutError } from "../http.js";
 import { QuotaQueryError } from "../types.js";
 /** The account provider's route key (llm-deepseek-account). */
 const ROUTE_ACCOUNT = 'deepseek-account';
@@ -51,19 +51,19 @@ export const deepseekAccountAdapter = {
     },
     async query(ctx) {
         if (ctx.readAccountBalance === undefined) {
-            throw new QuotaQueryError('signed-out', ROUTE_ACCOUNT);
+            throw new QuotaQueryError('signed-out', ROUTE_ACCOUNT, { reason: 'signed-out' });
         }
         let read;
         try {
             read = await ctx.readAccountBalance();
         }
         catch (error) {
-            throw new QuotaQueryError('network', error instanceof Error ? error.message : String(error));
+            throw new QuotaQueryError('network', error instanceof Error ? error.message : String(error), { reason: isAbortOrTimeoutError(error, ctx.signal) ? 'timeout' : 'account-service-failed' });
         }
         if (read === null)
-            throw new QuotaQueryError('signed-out', ROUTE_ACCOUNT);
+            throw new QuotaQueryError('signed-out', ROUTE_ACCOUNT, { reason: 'signed-out' });
         if (read.status !== 'ready' || read.value === undefined) {
-            throw new QuotaQueryError('network', 'account balance failed');
+            throw new QuotaQueryError('network', 'account balance failed', { reason: 'account-service-failed' });
         }
         const windows = [];
         const recharge = pickWallet(read.value);
@@ -88,4 +88,3 @@ export const deepseekAccountAdapter = {
         return { windows };
     },
 };
-//# sourceMappingURL=deepseek-account.js.map

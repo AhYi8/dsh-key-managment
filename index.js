@@ -402,8 +402,24 @@ export function apply(ctx, config) {
     return profile !== null && typeof profile === 'object' ? profile : undefined
   }
 
-  /** 适配器 id 缓存:键为 provider,值为 { settings, adapterId }。 */
+  /**
+   * 适配器 id 缓存:键为 provider,值为 { settings, adapterId, expiresAt }。
+   * settings 是服务对象而非快照,同一对象下 profile.baseURL 仍可能被修改,
+   * 因此不能只按服务对象身份失效:配合宿主事件清空 + 短 TTL 兜底。
+   */
+  const ADAPTER_ID_CACHE_TTL_MS = 5_000
   const adapterIdCache = new Map()
+
+  // 设置文档更新/整份配置重载时立即清空适配器缓存;即使事件缺失,
+  // 5 秒 TTL 也保证修改 baseURL 后展示与调度结论很快跟上真实探测解析。
+  ctx.effect(() => {
+    const offUpdate = ctx.on('settings/document-updated', () => adapterIdCache.clear())
+    const offReload = ctx.on('app-boot/config-reload', () => adapterIdCache.clear())
+    return () => {
+      if (typeof offUpdate === 'function') offUpdate()
+      if (typeof offReload === 'function') offReload()
+    }
+  }, 'dsh-key-managment: adapterId 缓存失效')
 
   /**
    * 渠道 → 额度适配器 id 的解析(供"余额型"判定与探测放行使用)。
@@ -412,10 +428,11 @@ export function apply(ctx, config) {
    * 加上目录/profile 的 baseURL 去 resolveQuotaAdapter,这里照抄同一输入,
    * 否则会出现"界面显示是余额型、实际探测走另一条适配器"的分裂。
    *
-   * 结果按 provider 缓存,以 settings 快照对象身份失效:profileOf 内部走
-   * settings.describe(),而那是遍历全部 profile 条目、逐条 JSON.stringify
-   * 并序列化 schema 的重操作。view() 与每 3 秒一次的 probeStatus 都会按
-   * 渠道调用本函数,不缓存就是每个渠道每次刷新都重付一遍全量描述的代价。
+   * profileOf 内部走 settings.describe(),那是遍历全部 profile 条目、逐条
+   * JSON.stringify 并序列化 schema 的重操作。view() 与每 3 秒一次的
+   * probeStatus 都会按渠道调用本函数,因此保留短缓存。settings 服务对象
+   * 在修改 baseURL 后通常不变,缓存改为:settings 对象身份 + 宿主更新事件
+   * 主动清空 + 5 秒 TTL 兜底,避免永远读到旧适配器。
    *
    * @returns 适配器 id;不支持探测时返回 undefined
    */
@@ -423,9 +440,9 @@ export function apply(ctx, config) {
     const record = recordOf(provider)
     if (record === undefined) return undefined
     const cached = adapterIdCache.get(provider)
-    // settings 快照换过(设置页保存、注入补齐)就重算;快照没换说明
-    // describe 的结果不会变,直接复用。
-    if (cached !== undefined && cached.settings === settings) return cached.adapterId
+    if (cached !== undefined && cached.settings === settings && cached.expiresAt > Date.now()) {
+      return cached.adapterId
+    }
     const baseURL = profileOf(provider)?.baseURL
     const resolved = withCatalogBaseUrl(record.provider, {
       ...(typeof baseURL === 'string' && baseURL !== '' ? { baseUrl: baseURL } : {}),
@@ -435,7 +452,7 @@ export function apply(ctx, config) {
       ...(resolved.baseUrl !== undefined ? { baseUrl: resolved.baseUrl } : {}),
     })
     const adapterId = adapter?.id
-    adapterIdCache.set(provider, { settings, adapterId })
+    adapterIdCache.set(provider, { settings, adapterId, expiresAt: Date.now() + ADAPTER_ID_CACHE_TTL_MS })
     return adapterId
   }
 

@@ -7,6 +7,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { healthFromQuota } from './core.js'
 import { probeKey, queryTimeoutOf } from './quota-bridge.js'
 import { deepseekBalanceAdapter } from './quota/adapters/deepseek-balance.js'
@@ -14,6 +15,18 @@ import { minimaxAdapter } from './quota/adapters/minimax.js'
 import { zhipuAdapter } from './quota/adapters/zhipu.js'
 import { magpieAdapter } from './quota/adapters/magpie.js'
 import { kimiAdapter } from './quota/adapters/kimi.js'
+import { commandCodeAdapter } from './quota/adapters/command-code.js'
+import { clinePassAdapter } from './quota/adapters/cline-pass.js'
+import { mimoAdapter } from './quota/adapters/mimo.js'
+import { moonshotBalanceAdapter } from './quota/adapters/moonshot-balance.js'
+import { newApiAdapter } from './quota/adapters/new-api.js'
+import { ollamaCloudAdapter } from './quota/adapters/ollama-cloud.js'
+import { openKodoAdapter } from './quota/adapters/openkodo.js'
+import { siliconFlowAdapter } from './quota/adapters/siliconflow.js'
+import { stepfunAdapter } from './quota/adapters/stepfun.js'
+import { sub2apiAdapter } from './quota/adapters/sub2api.js'
+import { zhipuBalanceAdapter } from './quota/adapters/zhipu-balance.js'
+import { resolveQuotaAdapter } from './quota/registry.js'
 
 /** 构造一个可控的 fetch:返回指定 JSON,并记录请求参数。 */
 function stubFetch(body, { status = 200 } = {}) {
@@ -531,4 +544,780 @@ test('probeKey 把适配器声明的预算真正交给 AbortSignal.timeout', asy
     AbortSignal.timeout = realTimeout
     globalThis.fetch = realFetch
   }
+})
+
+/* ---------------------- 2026-12 移植声明式新增适配器 ---------------------- */
+
+test('registry:新增适配器按路由键或主机命中,套餐型优先于余额型', () => {
+  assert.equal(resolveQuotaAdapter({ provider: 'stepfun' }).id, 'stepfun')
+  assert.equal(resolveQuotaAdapter({ provider: 'moonshot' }).id, 'moonshot-balance')
+  assert.equal(resolveQuotaAdapter({ provider: 'kimi-coding' }).id, 'kimi-coding-plan')
+  assert.equal(resolveQuotaAdapter({ provider: 'mimo' }).id, 'mimo')
+  assert.equal(resolveQuotaAdapter({ provider: 'sub2api' }).id, 'sub2api')
+  assert.equal(resolveQuotaAdapter({ provider: 'newapi' }).id, 'new-api')
+  assert.equal(resolveQuotaAdapter({ provider: 'zhipu' }).id, 'zhipu-balance')
+  assert.equal(resolveQuotaAdapter({ provider: 'zai-coding-cn' }).id, 'zhipu-coding-plan')
+  // 智谱同域名下 Coding Plan 与按量 API 共存:标准 /api/paas/v4 必须落到余额适配器,
+  // 只有明确 /coding 路径或 coding 路由键才归 Coding Plan。
+  assert.equal(
+    resolveQuotaAdapter({ provider: 'zhipu', baseUrl: 'https://open.bigmodel.cn/api/paas/v4' }).id,
+    'zhipu-balance')
+  assert.equal(
+    resolveQuotaAdapter({ provider: 'bigmodel', baseUrl: 'https://open.bigmodel.cn/v1' }).id,
+    'zhipu-balance')
+  assert.equal(
+    resolveQuotaAdapter({ provider: 'zhipu', baseUrl: 'https://api.z.ai/api/paas/v4' }).id,
+    'zhipu-balance')
+  assert.equal(
+    resolveQuotaAdapter({ provider: 'relay', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4' }).id,
+    'zhipu-coding-plan')
+  assert.equal(
+    resolveQuotaAdapter({ provider: 'relay', baseUrl: 'https://api.z.ai/api/coding/paas/v4' }).id,
+    'zhipu-coding-plan')
+  assert.equal(
+    resolveQuotaAdapter({ provider: 'relay', baseUrl: 'https://api.siliconflow.cn/v1' }).id,
+    'siliconflow-balance')
+  assert.equal(
+    resolveQuotaAdapter({ provider: 'relay', baseUrl: 'https://ollama.com/v1' }).id,
+    'ollama-cloud')
+  assert.equal(
+    resolveQuotaAdapter({ provider: 'relay', baseUrl: 'https://api.openkodo.dev/v1' }).id,
+    'openkodo-plan')
+  assert.equal(
+    resolveQuotaAdapter({ provider: 'relay', baseUrl: 'https://api.cline.bot/api/v1' }).id,
+    'cline-pass')
+  // 未知公网域名不能被任何适配器认领。
+  assert.equal(resolveQuotaAdapter({ provider: 'relay', baseUrl: 'https://proxy.example.com/v1' }), undefined)
+})
+
+test('siliconflow 适配器:读取账户总额,国际站按美元计价', async () => {
+  const { fetchFn, calls } = stubFetch({
+    status: true,
+    data: { totalBalance: '14.20', chargeBalance: '10.00', balance: '4.20' },
+  })
+  const result = await siliconFlowAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn })
+  assert.deepEqual(result.windows, [{ tier: 'balance', remainingValue: 14.2, unit: 'cny' }])
+  assert.equal(calls[0].url, 'https://api.siliconflow.cn/v1/user/info')
+  assert.equal(calls[0].init.headers.authorization, 'Bearer sk-test')
+
+  const intl = stubFetch({ data: { chargeBalance: '9.5' } })
+  const intlResult = await siliconFlowAdapter.query({
+    provider: 'relay',
+    baseUrl: 'https://api.siliconflow.com/v1',
+    apiKey: 'sk-test',
+    fetchFn: intl.fetchFn,
+  })
+  assert.deepEqual(intlResult.windows, [{ tier: 'balance', remainingValue: 9.5, unit: 'usd' }])
+  assert.equal(intl.calls[0].url, 'https://api.siliconflow.com/v1/user/info')
+})
+
+test('siliconflow 适配器:业务失败抛 provider-error,只匹配两站主机', async () => {
+  const { fetchFn } = stubFetch({ status: false, message: 'Token is invalid' })
+  await assert.rejects(
+    () => siliconFlowAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn }),
+    error => error?.kind === 'http' && error?.reason === 'provider-error' && /Token is invalid/.test(error.message))
+  assert.equal(siliconFlowAdapter.matches({ provider: 'relay', baseUrl: 'https://api.siliconflow.cn/v1' }), true)
+  assert.equal(siliconFlowAdapter.matches({ provider: 'relay', baseUrl: 'https://api.siliconflow.com/v1' }), true)
+  assert.equal(siliconFlowAdapter.matches({ provider: 'siliconflow' }), false)
+  assert.equal(siliconFlowAdapter.matches({ provider: 'relay', baseUrl: 'https://notsiliconflow.cn/v1' }), false)
+})
+
+test('ollama-cloud 适配器:月度 allowance 用剩余/总额度,已购额度独立成余额窗口', async () => {
+  const { fetchFn, calls } = stubFetch({
+    included: {
+      balance_usd: 72.5,
+      allowance_usd: 100,
+      period: { until: '2026-10-15T09:30:00Z' },
+    },
+    purchased: { balance_usd: 25 },
+  })
+  const result = await ollamaCloudAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn })
+  assert.deepEqual(result.windows, [
+    {
+      tier: 'monthly',
+      remainingValue: 72.5,
+      maxValue: 100,
+      unit: 'usd',
+      resetAt: Date.parse('2026-10-15T09:30:00Z'),
+    },
+    { tier: 'balance', remainingValue: 25, unit: 'usd' },
+  ])
+  assert.equal(calls[0].url, 'https://ollama.com/api/balance')
+  assert.equal(calls[0].init.headers.authorization, 'Bearer sk-test')
+})
+
+test('ollama-cloud 适配器:旧版 remaining_percent 不取反,归零判限流', async () => {
+  const { fetchFn } = stubFetch({
+    included: {
+      session: { remaining_percent: 75, resets_at: '2026-10-01T07:00:00Z' },
+      weekly: { remaining_percent: 0, resets_at: 1_800_000_000 },
+    },
+    purchased: { balance_usd: 25 },
+  })
+  const result = await ollamaCloudAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn })
+  assert.deepEqual(result.windows, [
+    { tier: 'five_hour', remainingPercent: 75, resetAt: Date.parse('2026-10-01T07:00:00Z') },
+    { tier: 'weekly', remainingPercent: 0, resetAt: 1_800_000_000_000 },
+    { tier: 'balance', remainingValue: 25, unit: 'usd' },
+  ])
+  const verdict = healthFromQuota({ status: 'ok', windows: result.windows }, 'ok', 0, 1_000_000)
+  assert.equal(verdict.health, 'limited')
+  assert.equal(verdict.cooldownUntil, 1_800_000_000_000)
+})
+
+test('ollama-cloud 适配器:月度 allowance 耗尽判限流并冷却到重置时间', async () => {
+  const { fetchFn } = stubFetch({
+    included: { balance_usd: 0, allowance_usd: 100, period: { until: 1_800_000_000 } },
+    purchased: {},
+  })
+  const result = await ollamaCloudAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn })
+  assert.equal(result.windows[0].tier, 'monthly')
+  const verdict = healthFromQuota({ status: 'ok', windows: result.windows }, 'ok', 0, 1_000_000)
+  assert.equal(verdict.health, 'limited')
+  assert.equal(verdict.cooldownUntil, 1_800_000_000_000)
+})
+
+test('ollama-cloud 适配器:无 allowance 时降级为普通余额,空响应报 parse', async () => {
+  const { fetchFn } = stubFetch({ included: { balance_usd: 3 }, purchased: {} })
+  const result = await ollamaCloudAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn })
+  assert.deepEqual(result.windows, [{ tier: 'balance', remainingValue: 3, unit: 'usd' }])
+  const empty = stubFetch({ included: {}, purchased: {} })
+  await assert.rejects(
+    () => ollamaCloudAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn: empty.fetchFn }),
+    error => error?.kind === 'parse')
+  // 本地 Ollama daemon 不是云端余额端点,必须不匹配。
+  assert.equal(ollamaCloudAdapter.matches({ provider: 'relay', baseUrl: 'http://localhost:11434/v1' }), false)
+  assert.equal(ollamaCloudAdapter.matches({ provider: 'ollama' }), false)
+})
+
+test('openkodo 适配器:百分比按百分点原样映射,未知版本或空结构报 parse', async () => {
+  const { fetchFn, calls } = stubFetch({
+    api_version: 1,
+    plan_used_pct: 1.06,
+    window_5h_used_pct: 12.5,
+    window_7d_used_pct: 3,
+    resets_5h_at: '2026-12-09T20:00:00Z',
+    resets_7d_at: '2026-12-14T00:00:00Z',
+    period_end: '2027-01-01T00:00:00Z',
+  })
+  const result = await openKodoAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn })
+  assert.deepEqual(result.windows, [
+    { tier: 'five_hour', usedPercent: 12.5, resetAt: Date.parse('2026-12-09T20:00:00Z') },
+    { tier: 'weekly', usedPercent: 3, resetAt: Date.parse('2026-12-14T00:00:00Z') },
+    { tier: 'monthly', usedPercent: 1.06, resetAt: Date.parse('2027-01-01T00:00:00Z') },
+  ])
+  assert.equal(calls[0].url, 'https://api.openkodo.dev/api/plugin/usage')
+  const versioned = stubFetch({ api_version: 2, window_5h_used_pct: 5 })
+  await assert.rejects(
+    () => openKodoAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn: versioned.fetchFn }),
+    error => error?.kind === 'parse' && error?.reason === 'unexpected-shape')
+  const empty = stubFetch({ api_version: 1, plan_used_pct: null, window_5h_used_pct: null })
+  await assert.rejects(
+    () => openKodoAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn: empty.fetchFn }),
+    error => error?.kind === 'parse')
+  assert.equal(openKodoAdapter.matches({ provider: 'openkodo' }), false)
+  assert.equal(openKodoAdapter.matches({ provider: 'relay', baseUrl: 'https://api.openkodo.dev/v1' }), true)
+})
+
+test('cline-pass 适配器:percentUsed 已是百分比,跳过未知类型与不可用数值', async () => {
+  const { fetchFn, calls } = stubFetch({
+    success: true,
+    data: {
+      limits: [
+        { type: 'five_hour', percentUsed: 42.5, resetsAt: '2026-12-09T20:00:00Z' },
+        { type: 'weekly', percentUsed: 7, resetsAt: '2026-12-14T00:00:00Z' },
+        { type: 'monthly', percentUsed: 0.5, resetsAt: '2027-01-01T00:00:00Z' },
+      ],
+    },
+  })
+  const result = await clinePassAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn })
+  assert.deepEqual(result.windows, [
+    { tier: 'five_hour', usedPercent: 42.5, resetAt: Date.parse('2026-12-09T20:00:00Z') },
+    { tier: 'weekly', usedPercent: 7, resetAt: Date.parse('2026-12-14T00:00:00Z') },
+    { tier: 'monthly', usedPercent: 0.5, resetAt: Date.parse('2027-01-01T00:00:00Z') },
+  ])
+  assert.equal(calls[0].url, 'https://api.cline.bot/api/v1/users/me/plan/usage-limits')
+  const partial = stubFetch({
+    success: true,
+    data: {
+      limits: [
+        { type: 'daily', percentUsed: 99 },
+        { type: 'weekly', percentUsed: null },
+        { type: 'monthly', percentUsed: '' },
+        { type: 'monthly', percentUsed: 12.5 },
+      ],
+    },
+  })
+  const partialRes = await clinePassAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn: partial.fetchFn })
+  assert.deepEqual(partialRes.windows, [{ tier: 'monthly', usedPercent: 12.5 }])
+  const missing = stubFetch({ success: true, data: {} })
+  await assert.rejects(
+    () => clinePassAdapter.query({ provider: 'relay', apiKey: 'sk-test', fetchFn: missing.fetchFn }),
+    error => error?.kind === 'parse' && /missing "data\.limits" array/.test(error.message))
+  assert.equal(clinePassAdapter.matches({ provider: 'clinepass' }), false)
+  assert.equal(clinePassAdapter.matches({ provider: 'relay', baseUrl: 'https://api.cline.bot/api/v1' }), true)
+})
+
+test('moonshot-balance 适配器:国内 CNY / 国际 USD,代理前缀保留,排除 kimi coding', async () => {
+  const cn = stubFetch({ code: 0, status: true, data: { available_balance: '88.50' } })
+  const cnResult = await moonshotBalanceAdapter.query({ provider: 'moonshot', apiKey: 'sk-test', fetchFn: cn.fetchFn })
+  assert.deepEqual(cnResult.windows, [{ tier: 'balance', remainingValue: 88.5, unit: 'cny' }])
+  assert.equal(cn.calls[0].url, 'https://api.moonshot.cn/v1/users/me/balance')
+  assert.equal(cn.calls[0].init.headers.authorization, 'Bearer sk-test')
+
+  const intl = stubFetch({ data: { available_balance: 12.25 } })
+  const intlResult = await moonshotBalanceAdapter.query({
+    provider: 'moonshot',
+    baseUrl: 'https://api.moonshot.ai/v1',
+    apiKey: 'sk-test',
+    fetchFn: intl.fetchFn,
+  })
+  assert.deepEqual(intlResult.windows, [{ tier: 'balance', remainingValue: 12.25, unit: 'usd' }])
+  assert.equal(intl.calls[0].url, 'https://api.moonshot.ai/v1/users/me/balance')
+
+  const proxy = stubFetch({ data: { available_balance: 5 } })
+  await moonshotBalanceAdapter.query({
+    provider: 'moonshot',
+    baseUrl: 'https://proxy.example.com/moonshot/v1/',
+    apiKey: 'sk-test',
+    fetchFn: proxy.fetchFn,
+  })
+  assert.equal(proxy.calls[0].url, 'https://proxy.example.com/moonshot/v1/users/me/balance')
+})
+
+test('moonshot-balance 适配器:错误分类细化且回显密钥被脱敏', async () => {
+  for (const [status, kind, reason] of [
+    [401, 'auth', 'unauthorized'],
+    [403, 'auth', 'forbidden'],
+    [429, 'http', 'rate-limited'],
+    [500, 'http', 'server-error'],
+  ]) {
+    const { fetchFn } = stubFetch({}, { status })
+    await assert.rejects(
+      () => moonshotBalanceAdapter.query({ provider: 'moonshot', apiKey: 'sk-test', fetchFn }),
+      error => error?.kind === kind && error?.reason === reason && error?.httpStatus === status)
+  }
+  const leak = stubFetch({ status: false, message: 'invalid key sk-test' })
+  await assert.rejects(
+    () => moonshotBalanceAdapter.query({ provider: 'moonshot', apiKey: 'sk-test', fetchFn: leak.fetchFn }),
+    error => error?.kind === 'http' && error?.reason === 'provider-error' && !error.message.includes('sk-test'))
+  assert.equal(moonshotBalanceAdapter.matches({ provider: 'moonshot' }), true)
+  assert.equal(moonshotBalanceAdapter.matches({ provider: 'moonshotai' }), true)
+  assert.equal(moonshotBalanceAdapter.matches({ provider: 'kimi-coding' }), false)
+  assert.equal(
+    moonshotBalanceAdapter.matches({ provider: 'moonshot', baseUrl: 'https://api.kimi.com/coding' }),
+    false)
+})
+
+test('zhipu-balance 适配器:国内 CNY / 国际 USD,排除 coding plan 路由与路径', async () => {
+  const domestic = stubFetch({ data: { availableBalance: '120.75' } })
+  const domesticResult = await zhipuBalanceAdapter.query({
+    provider: 'zhipu',
+    apiKey: 'sk-test',
+    fetchFn: domestic.fetchFn,
+  })
+  assert.deepEqual(domesticResult.windows, [{ tier: 'balance', remainingValue: 120.75, unit: 'cny' }])
+  assert.equal(domestic.calls[0].url, 'https://open.bigmodel.cn/api/paas/v4/billing/balance')
+  assert.equal(domestic.calls[0].init.headers.authorization, 'Bearer sk-test')
+
+  const intl = stubFetch({ total_balance: 9.5 })
+  const intlResult = await zhipuBalanceAdapter.query({
+    provider: 'test',
+    baseUrl: 'https://api.z.ai/api/paas/v4',
+    apiKey: 'sk-test',
+    fetchFn: intl.fetchFn,
+  })
+  assert.deepEqual(intlResult.windows, [{ tier: 'balance', remainingValue: 9.5, unit: 'usd' }])
+  assert.equal(intl.calls[0].url, 'https://api.z.ai/api/paas/v4/billing/balance')
+
+  assert.equal(zhipuBalanceAdapter.matches({ provider: 'zhipu' }), true)
+  assert.equal(zhipuBalanceAdapter.matches({ provider: 'zai-coding-cn' }), false)
+  assert.equal(
+    zhipuBalanceAdapter.matches({ provider: 'zhipu', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4' }),
+    false)
+  const empty = stubFetch({ data: { level: 'free' } })
+  await assert.rejects(
+    () => zhipuBalanceAdapter.query({ provider: 'zhipu', apiKey: 'sk-test', fetchFn: empty.fetchFn }),
+    error => error?.kind === 'parse' && error?.reason === 'unexpected-shape')
+})
+
+test('mimo 适配器:sk 密钥查余额,tp 密钥与 token-plan 路由查套餐,形状不混用', async () => {
+  const balance = stubFetch({ data: { balance: '42.00', currency: 'CNY' } })
+  const balanceResult = await mimoAdapter.query({
+    provider: 'mimo',
+    apiKey: 'sk-mimo-normal',
+    fetchFn: balance.fetchFn,
+  })
+  assert.deepEqual(balanceResult.windows, [{ tier: 'balance', remainingValue: 42, unit: 'cny' }])
+  assert.equal(balance.calls[0].url, 'https://api.xiaomimimo.com/v1/balance')
+
+  const plan = stubFetch({
+    data: {
+      plan: 'Pro',
+      limits: [
+        { type: '5h', used_percent: 35, reset_at: 1_780_000_000 },
+        { type: 'weekly', used_ratio: 0.5, reset_at: '2026-12-31T00:00:00Z' },
+      ],
+    },
+  })
+  const planResult = await mimoAdapter.query({
+    provider: 'mimo',
+    apiKey: 'tp-mimo-plan',
+    fetchFn: plan.fetchFn,
+  })
+  assert.equal(plan.calls[0].url, 'https://token-plan-cn.xiaomimimo.com/v1/quota')
+  assert.equal(planResult.planTier, 'Pro')
+  assert.deepEqual(planResult.windows, [
+    { tier: 'five_hour', usedPercent: 35, resetAt: 1_780_000_000_000 },
+    { tier: 'weekly', usedPercent: 50, resetAt: Date.parse('2026-12-31T00:00:00Z') },
+  ])
+
+  const byHost = stubFetch({ data: { five_hour: { remainingPercent: 75 } } })
+  const byHostResult = await mimoAdapter.query({
+    provider: 'custom',
+    baseUrl: 'https://token-plan-cn.xiaomimimo.com/v1',
+    apiKey: 'other-key',
+    fetchFn: byHost.fetchFn,
+  })
+  assert.equal(byHost.calls[0].url, 'https://token-plan-cn.xiaomimimo.com/v1/quota')
+  assert.deepEqual(byHostResult.windows, [{ tier: 'five_hour', remainingPercent: 75 }])
+
+  // 自定义代理必须保留路径前缀,只剥末尾 /v1。
+  const proxy = stubFetch({ data: { balance: '9.00' } })
+  const proxyResult = await mimoAdapter.query({
+    provider: 'mimo',
+    baseUrl: 'https://gw.example/proxy/v1',
+    apiKey: 'sk-mimo-proxy',
+    fetchFn: proxy.fetchFn,
+  })
+  assert.equal(proxy.calls[0].url, 'https://gw.example/proxy/v1/balance')
+  assert.deepEqual(proxyResult.windows, [{ tier: 'balance', remainingValue: 9, unit: 'cny' }])
+
+  const mixed = stubFetch({ data: { limits: [{ type: '5h', used_percent: 10 }] } })
+  await assert.rejects(
+    () => mimoAdapter.query({ provider: 'mimo', apiKey: 'sk-mimo', fetchFn: mixed.fetchFn }),
+    error => error?.kind === 'parse' && error?.reason === 'unexpected-shape')
+  assert.equal(mimoAdapter.matches({ provider: 'mimo-token-plan' }), true)
+  assert.equal(mimoAdapter.matches({ provider: 'custom', baseUrl: 'https://api.xiaomimimo.com/v1' }), true)
+})
+
+test('stepfun 适配器:读取 CNY 余额并保留代理前缀,错误分类细化', async () => {
+  const { fetchFn, calls } = stubFetch({ balance: '66.6' })
+  const result = await stepfunAdapter.query({ provider: 'stepfun', apiKey: 'sk-test', fetchFn })
+  assert.deepEqual(result.windows, [{ tier: 'balance', remainingValue: 66.6, unit: 'cny' }])
+  assert.equal(calls[0].url, 'https://api.stepfun.com/v1/balance')
+  assert.equal(calls[0].init.headers.authorization, 'Bearer sk-test')
+
+  const nested = stubFetch({ data: { available_balance: 15 } })
+  const nestedResult = await stepfunAdapter.query({
+    provider: 'custom',
+    baseUrl: 'https://proxy.example.com/step/v1',
+    apiKey: 'sk-test',
+    fetchFn: nested.fetchFn,
+  })
+  assert.deepEqual(nestedResult.windows, [{ tier: 'balance', remainingValue: 15, unit: 'cny' }])
+  assert.equal(nested.calls[0].url, 'https://proxy.example.com/step/v1/balance')
+
+  const err = stubFetch({}, { status: 429 })
+  await assert.rejects(
+    () => stepfunAdapter.query({ provider: 'stepfun', apiKey: 'sk-test', fetchFn: err.fetchFn }),
+    error => error?.kind === 'http' && error?.reason === 'rate-limited' && error?.httpStatus === 429)
+  const bad = stubFetch({ data: {} })
+  await assert.rejects(
+    () => stepfunAdapter.query({ provider: 'stepfun', apiKey: 'sk-test', fetchFn: bad.fetchFn }),
+    error => error?.kind === 'parse' && error?.reason === 'unexpected-shape')
+  assert.equal(stepfunAdapter.matches({ provider: 'stepfun' }), true)
+  assert.equal(stepfunAdapter.matches({ provider: 'custom', baseUrl: 'https://proxy.example.com/v1' }), false)
+})
+
+test('sub2api 适配器:解析限流窗口、订阅周期、每日用量与钱包余额', async () => {
+  const { fetchFn, calls } = stubFetch({
+    plan: 'Plus',
+    five_hour: { used: 30, limit: 100, reset_at: 1_780_000_000 },
+    daily_usage: 5,
+    daily_limit: 20,
+    weekly: { used_percent: 45, reset_at: 1_780_500_000 },
+    subscription: { monthly: { used: 10, limit: 50 } },
+    balance: '18.25',
+    currency: 'USD',
+  })
+  const result = await sub2apiAdapter.query({
+    provider: 'my-sub2api',
+    baseUrl: 'https://relay.example.com/v1',
+    apiKey: 'sk-test',
+    fetchFn,
+  })
+  assert.equal(calls[0].url, 'https://relay.example.com/v1/usage')
+  assert.equal(calls[0].init.headers.authorization, 'Bearer sk-test')
+  assert.equal(result.planTier, 'Plus')
+  assert.deepEqual(result.windows, [
+    { tier: 'five_hour', usedPercent: 30, resetAt: 1_780_000_000_000 },
+    { tier: 'weekly', usedPercent: 45, resetAt: 1_780_500_000_000 },
+    { tier: 'monthly', usedPercent: 20 },
+    { tier: 'other', name: 'Daily', usedPercent: 25 },
+    { tier: 'balance', remainingValue: 18.25, unit: 'usd' },
+  ])
+  // 反向代理部署在子路径下时必须保留前缀,不能打到同域根路径。
+  const nested = stubFetch({ balance: '5.00' })
+  const nestedResult = await sub2apiAdapter.query({
+    provider: 'sub2api',
+    baseUrl: 'https://relay.example.com/tenant/sub2api/v1',
+    apiKey: 'sk-test',
+    fetchFn: nested.fetchFn,
+  })
+  assert.equal(nested.calls[0].url, 'https://relay.example.com/tenant/sub2api/v1/usage')
+  assert.deepEqual(nestedResult.windows, [{ tier: 'balance', remainingValue: 5, unit: 'usd' }])
+  const missingBase = stubFetch({ balance: 10 })
+  await assert.rejects(
+    () => sub2apiAdapter.query({ provider: 'sub2api', apiKey: 'sk-test', fetchFn: missingBase.fetchFn }),
+    error => error?.kind === 'parse' && error?.reason === 'unexpected-shape')
+  const empty = stubFetch({ ok: true })
+  await assert.rejects(
+    () => sub2apiAdapter.query({
+      provider: 'sub2api',
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey: 'sk-test',
+      fetchFn: empty.fetchFn,
+    }),
+    error => error?.kind === 'parse' && error?.reason === 'unexpected-shape')
+  assert.equal(sub2apiAdapter.matches({ provider: 'my-Sub2API-relay' }), true)
+  assert.equal(
+    sub2apiAdapter.matches({ provider: 'openai', baseUrl: 'https://api.openai.com/v1' }),
+    false)
+})
+
+test('new-api 适配器:500000 配额单位折 1 美元,保留代理前缀,支持不限额度', async () => {
+  const { fetchFn, calls } = stubFetch({
+    code: true,
+    message: 'ok',
+    data: {
+      total_granted: 10_000_000,
+      total_used: 2_500_000,
+      total_available: 7_500_000,
+      unlimited_quota: false,
+      expires_at: 1_800_000_000,
+    },
+  })
+  const result = await newApiAdapter.query({
+    provider: 'my-new-api',
+    baseUrl: 'https://relay.example.com/proxy/v1/',
+    apiKey: 'sk-test',
+    fetchFn,
+  })
+  assert.equal(calls[0].url, 'https://relay.example.com/proxy/api/usage/token/')
+  assert.equal(calls[0].init.headers.authorization, 'Bearer sk-test')
+  assert.deepEqual(result.windows, [{
+    tier: 'balance',
+    remainingValue: 15,
+    maxValue: 20,
+    usedPercent: 25,
+    unit: 'usd',
+    resetAt: 1_800_000_000_000,
+  }])
+
+  const unlimited = stubFetch({
+    data: { unlimited_quota: true, total_used: 1_250_000, total_available: 0, expires_at: 0 },
+  })
+  const unlimitedResult = await newApiAdapter.query({
+    provider: 'new-api',
+    baseUrl: 'https://relay.example.com/v1',
+    apiKey: 'sk-test',
+    fetchFn: unlimited.fetchFn,
+  })
+  assert.deepEqual(unlimitedResult.windows, [{ tier: 'other', name: 'Unlimited (Used $2.50)' }])
+  assert.equal(unlimitedResult.windows[0].remainingValue, undefined)
+  assert.equal(unlimitedResult.windows[0].usedPercent, undefined)
+
+  const bad = stubFetch({ data: { unlimited_quota: false } })
+  await assert.rejects(
+    () => newApiAdapter.query({
+      provider: 'new-api',
+      baseUrl: 'https://relay.example.com',
+      apiKey: 'sk-test',
+      fetchFn: bad.fetchFn,
+    }),
+    error => error?.kind === 'parse' && error?.reason === 'unexpected-shape')
+  for (const provider of ['newapi', 'new-api', 'my-OneAPI', 'one-api-relay', 'voapi']) {
+    assert.equal(newApiAdapter.matches({ provider }), true)
+  }
+  assert.equal(newApiAdapter.matches({ provider: 'openai', baseUrl: 'https://api.openai.com/v1' }), false)
+})
+
+test('probeKey 透传新增错误原因字段,429 判为限流退避', async () => {
+  const realFetch = globalThis.fetch
+  const { fetchFn } = stubFetch({}, { status: 429 })
+  globalThis.fetch = fetchFn
+  try {
+    const ctx = { credentials: { async resolve() { return { value: 'sk-test' } } } }
+    const payload = await probeKey(
+      ctx,
+      { provider: 'relay' },
+      { id: 'k1', ref: 'R' },
+      { baseURL: 'https://api.siliconflow.cn/v1' },
+      new Map(),
+      new Map(),
+      true,
+    )
+    assert.equal(payload.status, 'error')
+    assert.deepEqual(payload.error, {
+      kind: 'http',
+      message: 'HTTP 429',
+      reason: 'rate-limited',
+      httpStatus: 429,
+    })
+    const verdict = healthFromQuota(payload, 'ok', 0, 1_000_000)
+    assert.equal(verdict.health, 'limited')
+    assert.ok(verdict.level >= 1)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('probeKey:智谱标准按量 baseURL 实际请求余额端点而非 coding 监控端点', async () => {
+  const realFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url) => {
+    calls.push(String(url))
+    return { ok: true, status: 200, json: async () => ({ data: { availableBalance: '8.00' } }) }
+  }
+  try {
+    const ctx = { credentials: { async resolve() { return { value: 'sk-test' } } } }
+    const payload = await probeKey(
+      ctx,
+      { provider: 'zhipu' },
+      { id: 'k1', ref: 'R' },
+      { baseURL: 'https://open.bigmodel.cn/api/paas/v4' },
+      new Map(),
+      new Map(),
+      true,
+    )
+    assert.equal(payload.status, 'ok')
+    assert.equal(payload.adapterId, 'zhipu-balance')
+    assert.equal(calls[0], 'https://open.bigmodel.cn/api/paas/v4/billing/balance')
+    assert.deepEqual(payload.windows, [{ tier: 'balance', remainingValue: 8, unit: 'cny' }])
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('probeKey:providerCode 回显密钥被脱敏,超长文本被截断', async () => {
+  const realFetch = globalThis.fetch
+  let body = { success: false, msg: 'failed', code: 'sk-super-secret' }
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => body })
+  try {
+    const ctx = { credentials: { async resolve() { return { value: 'sk-super-secret' } } } }
+    let payload = await probeKey(
+      ctx, { provider: 'zhipu' }, { id: 'k1', ref: 'R' }, undefined,
+      new Map(), new Map(), true,
+    )
+    assert.equal(payload.status, 'error')
+    assert.equal(payload.error.providerCode, '***')
+    assert.ok(!JSON.stringify(payload).includes('sk-super-secret'))
+
+    body = { success: false, msg: 'failed', code: 'x'.repeat(500) }
+    payload = await probeKey(
+      ctx, { provider: 'zhipu' }, { id: 'k1', ref: 'R' }, undefined,
+      new Map(), new Map(), true,
+    )
+    assert.equal(payload.status, 'error')
+    assert.equal(payload.error.providerCode.length, 80)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('http:响应头到达后读取 body 超时归为 network/timeout', async () => {
+  const timeoutError = new Error('body timeout')
+  timeoutError.name = 'TimeoutError'
+  const fetchFn = async () => ({
+    ok: true, status: 200, json: async () => { throw timeoutError },
+  })
+  await assert.rejects(
+    () => stepfunAdapter.query({ provider: 'stepfun', apiKey: 'sk-test', fetchFn }),
+    error => error?.kind === 'network' && error?.reason === 'timeout' && /body timeout/.test(error.message))
+})
+
+test('deepseek-balance 适配器:官方 /beta 路径归平台根,代理前缀保留并剥已知后缀', async () => {
+  const body = { balance_infos: [{ currency: 'CNY', total_balance: '1.00' }] }
+  const official = stubFetch(body)
+  await deepseekBalanceAdapter.query({
+    provider: 'deepseek-official',
+    baseUrl: 'https://api.deepseek.com/beta',
+    apiKey: 'sk-test',
+    fetchFn: official.fetchFn,
+  })
+  assert.equal(official.calls[0].url, 'https://api.deepseek.com/user/balance')
+
+  const proxy = stubFetch(body)
+  await deepseekBalanceAdapter.query({
+    provider: 'deepseek-official',
+    baseUrl: 'https://gw.example/deepseek/anthropic',
+    apiKey: 'sk-test',
+    fetchFn: proxy.fetchFn,
+  })
+  assert.equal(proxy.calls[0].url, 'https://gw.example/deepseek/user/balance')
+})
+
+test('command-code 适配器:credits 与 subscriptions 并发发起', async () => {
+  const respond = body => ({ ok: true, status: 200, json: async () => body })
+  const calls = []
+  let concurrencyChecks = 0
+  const fetchFn = async (url) => {
+    const text = String(url)
+    calls.push(text)
+    if (text.includes('/alpha/whoami')) return respond({ org: { id: 'org-1' } })
+    if (text.includes('/alpha/billing/credits')) {
+      // 让出一个微任务再检查:并发实现里 subscriptions 在同一轮同步发起,
+      // 此时已经被记录;串行实现要等 credits 返回后才发 subscriptions,
+      // 会在这里直接抛错,不依赖任何墙钟超时。
+      await Promise.resolve()
+      if (!calls.some(item => item.includes('/alpha/billing/subscriptions'))) {
+        throw new Error('subscriptions 未与 credits 并发发起')
+      }
+      concurrencyChecks += 1
+      return respond({ credits: { monthlyCredits: 100, purchasedCredits: 0, freeCredits: 0 } })
+    }
+    if (text.includes('/alpha/billing/subscriptions')) {
+      return respond({ data: { planId: 'individual-pro', currentPeriodEnd: '2026-12-31T00:00:00Z' } })
+    }
+    if (text.includes('/alpha/usage/summary')) return respond({ totalCost: 50 })
+    throw new Error(`unexpected url ${url}`)
+  }
+  const result = await commandCodeAdapter.query({
+    provider: 'relay',
+    baseUrl: 'https://api.commandcode.ai/v1',
+    apiKey: 'sk-test',
+    fetchFn,
+  })
+  assert.equal(concurrencyChecks, 1)
+  assert.equal(result.planTier, 'Pro')
+  assert.ok(calls.some(url => url.includes('/alpha/billing/credits') && url.includes('orgId=org-1')))
+  assert.ok(calls.some(url => url.includes('/alpha/billing/subscriptions') && url.includes('orgId=org-1')))
+  assert.equal(result.windows.length, 1)
+  assert.equal(result.windows[0].tier, 'monthly')
+})
+
+test('command-code 适配器:credits 或 subscriptions 失败时原错误向上抛', async () => {
+  for (const failPath of ['/alpha/billing/credits', '/alpha/billing/subscriptions']) {
+    const fetchFn = async (url) => {
+      const text = String(url)
+      if (text.includes('/alpha/whoami')) return { ok: true, status: 200, json: async () => ({}) }
+      if (text.includes(failPath)) throw new Error(`boom ${failPath}`)
+      return { ok: true, status: 200, json: async () => ({ credits: {}, totalCost: 0 }) }
+    }
+    await assert.rejects(
+      () => commandCodeAdapter.query({
+        provider: 'relay',
+        baseUrl: 'https://api.commandcode.ai/v1',
+        apiKey: 'sk-test',
+        fetchFn,
+      }),
+      error => error?.kind === 'network' && error.message.includes('boom'))
+  }
+})
+
+test('客户端配额展示模型:混合钱包、带比例余额、Unlimited 与边界值', async () => {
+  const source = (await readFile(new URL('./client.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
+  const extract = (name) => {
+    const start = source.indexOf(`    function ${name}(`)
+    assert.notEqual(start, -1, `client.js 缺少 ${name}`)
+    const end = source.indexOf('\n    }\n', start)
+    assert.notEqual(end, -1, `${name} 函数体未闭合`)
+    return source.slice(start, end + '\n    }'.length)
+  }
+  const factory = new Function(
+    `${extract('windowDisplayOf')}\n${extract('quotaDisplayOf')}\n${extract('balanceWindowOf')}\n`
+    + 'return { windowDisplayOf, quotaDisplayOf, balanceWindowOf }')
+  const { windowDisplayOf, quotaDisplayOf, balanceWindowOf } = factory()
+  const displayOf = windows => quotaDisplayOf({ status: 'ok', windows })
+  const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} ≉ ${expected}`)
+
+  // 1) ollama-cloud 真实混合形状:月度 72.5/100 + 已购余额 0。
+  //    主展示与行内金额都必须选月度 allowance,不能选 0 的已购余额。
+  const mixed = displayOf([
+    { tier: 'monthly', remainingValue: 72.5, maxValue: 100, unit: 'usd' },
+    { tier: 'balance', remainingValue: 0, unit: 'usd' },
+  ])
+  close(mixed.primary.ratio, 72.5)
+  assert.equal(mixed.primary.pureBalance, false)
+  assert.equal(mixed.primary.amount.value, 72.5)
+  assert.deepEqual(
+    balanceWindowOf({ status: 'ok', windows: [
+      { tier: 'monthly', remainingValue: 72.5, maxValue: 100, unit: 'usd' },
+      { tier: 'balance', remainingValue: 0, unit: 'usd' },
+    ] }),
+    { value: 72.5, unit: 'usd', available: undefined })
+
+  // 2) 反向:月度归零但已购余额还有 25 美元 → 主展示切到可用余额,不显示余额不足。
+  const reverse = displayOf([
+    { tier: 'monthly', remainingValue: 0, maxValue: 100, unit: 'usd' },
+    { tier: 'balance', remainingValue: 25, unit: 'usd' },
+  ])
+  assert.equal(reverse.primary.pureBalance, true)
+  assert.equal(reverse.primary.amount.value, 25)
+  assert.deepEqual(
+    balanceWindowOf({ status: 'ok', windows: [
+      { tier: 'monthly', remainingValue: 0, maxValue: 100, unit: 'usd' },
+      { tier: 'balance', remainingValue: 25, unit: 'usd' },
+    ] }),
+    { value: 25, unit: 'usd', available: undefined })
+
+  // 3) 单独的 1/100 月度窗口按 1% 画环,不能当成纯余额画满圈。
+  const low = displayOf([{ tier: 'monthly', remainingValue: 1, maxValue: 100, unit: 'usd' }])
+  assert.equal(low.primary.pureBalance, false)
+  close(low.primary.ratio, 1)
+  close(low.primary.amount.value, 1)
+
+  // 4) new-api 余额窗口带 usedPercent/maxValue:保留比例、金额与耗尽态。
+  const newApi = displayOf([
+    { tier: 'balance', remainingValue: 15, maxValue: 20, usedPercent: 25, unit: 'usd', resetAt: 123 },
+  ])
+  assert.equal(newApi.primary.pureBalance, false)
+  close(newApi.primary.ratio, 75)
+  assert.equal(newApi.primary.amount.value, 15)
+  const exhaustedBalance = windowDisplayOf({ tier: 'balance', remainingValue: 5, maxValue: 20, usedPercent: 100, unit: 'usd' })
+  assert.equal(exhaustedBalance.empty, true)
+  assert.equal(exhaustedBalance.ratio, 0)
+
+  // 5) Unlimited:成功但没有数值比例的窗口仍选出名称作为主展示,不是 loading;
+  //    行内金额标签返回 undefined,不伪造 0 余额。
+  const unlimitedPayload = { status: 'ok', windows: [{ tier: 'other', name: 'Unlimited (Used $2.50)' }] }
+  const unlimited = quotaDisplayOf(unlimitedPayload)
+  assert.equal(unlimited.primary.name, 'Unlimited (Used $2.50)')
+  assert.equal(unlimited.primary.ratio, undefined)
+  assert.equal(unlimited.primary.amount, undefined)
+  assert.equal(balanceWindowOf(unlimitedPayload), undefined)
+
+  // 6) 百分比套餐窗口优先作圆环主展示,余额仍供行内金额标签使用。
+  const subPayload = {
+    status: 'ok',
+    windows: [{ tier: 'five_hour', usedPercent: 30 }, { tier: 'balance', remainingValue: 18, unit: 'usd' }],
+  }
+  const sub = quotaDisplayOf(subPayload)
+  close(sub.primary.ratio, 70)
+  assert.equal(sub.primary.index, 0)
+  assert.equal(balanceWindowOf(subPayload).value, 18)
+
+  // 7) 百分比窗口耗尽时,即便钱包还有钱,健康判定也是 limited;主展示红色 0% 对齐状态。
+  const limited = displayOf([
+    { tier: 'five_hour', usedPercent: 100, resetAt: 1 },
+    { tier: 'balance', remainingValue: 25, unit: 'usd' },
+  ])
+  assert.equal(limited.primary.index, 0)
+  assert.equal(limited.primary.ratio, 0)
+
+  // 8) 边界截断与纯余额 available=false 语义。
+  assert.equal(windowDisplayOf({ usedPercent: -20 }).ratio, 100)
+  assert.equal(windowDisplayOf({ usedPercent: 150 }).ratio, 0)
+  assert.equal(windowDisplayOf({ remainingPercent: 140 }).ratio, 100)
+  assert.equal(windowDisplayOf({ remainingValue: 120, maxValue: 100 }).ratio, 100)
+  const unavailable = windowDisplayOf({ tier: 'balance', remainingValue: 5, available: false, unit: 'usd' })
+  assert.equal(unavailable.empty, true)
+  assert.equal(unavailable.pureBalance, true)
+
+  // 组件接线护栏:圆环与明细都必须消费同一份 quotaDisplayOf 模型,
+  // 且成功但无数值的窗口标题不能回落到"加载中"。
+  assert.match(source, /const display = quotaDisplayOf\(payload\)/)
+  assert.match(source, /primary\?\.name \?\? props\.t\('quota'\)/)
+  assert.match(source, /\(display\?\.windows \?\? \[\]\)\.map/)
 })

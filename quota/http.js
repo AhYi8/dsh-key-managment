@@ -7,6 +7,11 @@
  * @module token-usage/quota/http
  */
 import { QuotaQueryError } from "./types.js";
+/** Whether an error or signal indicates an abort / timeout cancellation. */
+export function isAbortOrTimeoutError(error, signal) {
+    return signal?.aborted === true
+        || (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError'));
+}
 /**
  * GET one URL and parse the JSON body, normalizing failures: 401/403 →
  * `auth`, other non-2xx → `http`, transport errors (DNS, timeout, abort)
@@ -27,28 +32,42 @@ export async function fetchJson(ctx, url, headers = {}) {
         });
     }
     catch (error) {
-        // Abort/timeout arrives here too — the query is dead either way, and
-        // the message is the only distinguishing detail worth keeping.
-        throw new QuotaQueryError('network', error instanceof Error ? error.message : String(error));
+        // Abort/timeout arrives here too — distinguish timeout from network unreachability.
+        throw new QuotaQueryError('network', error instanceof Error ? error.message : String(error), { reason: isAbortOrTimeoutError(error, ctx.signal) ? 'timeout' : 'unreachable' });
     }
-    if (response.status === 401 || response.status === 403) {
-        throw new QuotaQueryError('auth', `HTTP ${String(response.status)}`);
+    if (response.status === 401) {
+        throw new QuotaQueryError('auth', 'HTTP 401', { reason: 'unauthorized', httpStatus: 401 });
+    }
+    if (response.status === 403) {
+        throw new QuotaQueryError('auth', 'HTTP 403', { reason: 'forbidden', httpStatus: 403 });
     }
     if (!response.ok) {
-        throw new QuotaQueryError('http', `HTTP ${String(response.status)}`);
+        const status = response.status;
+        const reason = status === 429
+            ? 'rate-limited'
+            : status === 404
+                ? 'endpoint-not-found'
+                : status >= 500
+                    ? 'server-error'
+                    : 'provider-error';
+        throw new QuotaQueryError('http', `HTTP ${String(status)}`, { reason, httpStatus: status });
     }
     try {
         return await response.json();
     }
     catch (error) {
-        throw new QuotaQueryError('parse', error instanceof Error ? error.message : String(error));
+        // 响应头已到但读 body 期间被超时/中止打断,属于网络超时而非 JSON 损坏。
+        if (isAbortOrTimeoutError(error, ctx.signal)) {
+            throw new QuotaQueryError('network', error instanceof Error ? error.message : String(error), { reason: 'timeout' });
+        }
+        throw new QuotaQueryError('parse', error instanceof Error ? error.message : String(error), { reason: 'invalid-json' });
     }
 }
 /** Read a required object field or fail with the normalized parse error. */
 export function requireObject(value, field) {
     const inner = value instanceof Object ? value[field] : undefined;
     if (typeof inner !== 'object' || inner === null) {
-        throw new QuotaQueryError('parse', `missing "${field}" object`);
+        throw new QuotaQueryError('parse', `missing "${field}" object`, { reason: 'unexpected-shape' });
     }
     return inner;
 }
@@ -56,7 +75,7 @@ export function requireObject(value, field) {
 export function requireArray(value, field) {
     const inner = value instanceof Object ? value[field] : undefined;
     if (!Array.isArray(inner)) {
-        throw new QuotaQueryError('parse', `missing "${field}" array`);
+        throw new QuotaQueryError('parse', `missing "${field}" array`, { reason: 'unexpected-shape' });
     }
     return inner;
 }
@@ -111,4 +130,3 @@ export function hostOf(baseUrl) {
         return undefined;
     }
 }
-//# sourceMappingURL=http.js.map

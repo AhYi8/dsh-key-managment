@@ -1639,3 +1639,38 @@ test('index.js:拒绝响应带 no-store,不被任何中间层缓存', async () =
     assert.equal(headers['cache-control'], 'no-store')
   })
 })
+
+test('index.js:profile.baseURL 变化后适配器缓存随设置事件失效并同步视图', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials, handlers } = mockCtx(disposers)
+    withProbeProviders(ctx, credentials, [['relay', 'Relay', 'RELAY_KEY']])
+    let baseURL = 'https://open.bigmodel.cn/api/paas/v4'
+    ctx.settings.describe = () => [{
+      ns: 'llm-pi-ai',
+      value: { providers: { relay: { apiKeyEnv: 'RELAY_KEY', baseURL } } },
+    }]
+    const api = apiOf(ctx, disposers)
+
+    const adopted = await api({ action: 'adoptProvider', provider: 'relay' })
+    assert.equal(adopted.ok, true)
+    let state = await api({ action: 'getState' })
+    assert.equal(state.providers[0].quotaSupported, true)
+    // 标准智谱按量路径解析到 zhipu-balance(余额型默认限流中仍探测)。
+    assert.equal(state.providers[0].probeWhileLimited, true)
+
+    // 同一个 settings 服务对象,只改变 describe() 返回的 baseURL:
+    // 宿主发出设置更新事件后缓存必须失效,不能继续用旧的 adapterId。
+    baseURL = 'https://open.bigmodel.cn/api/coding/paas/v4'
+    handlers.get('settings/document-updated')?.('llm-pi-ai', 1)
+    state = await api({ action: 'getState' })
+    assert.equal(state.providers[0].quotaSupported, true)
+    // Coding Plan 套餐型默认不在限流冷却中探测。
+    assert.equal(state.providers[0].probeWhileLimited, false)
+
+    baseURL = 'https://api.example.com/v1'
+    handlers.get('app-boot/config-reload')?.()
+    state = await api({ action: 'getState' })
+    assert.equal(state.providers[0].quotaSupported, false)
+    assert.equal(state.providers[0].probeWhileLimited, false)
+  })
+})
