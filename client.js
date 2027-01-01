@@ -47,9 +47,115 @@ window.__ModuleLoader__.load({
       return element.scrollHeight - element.scrollTop - element.clientHeight <= 32
     }
 
+    /**
+     * 把文本写入剪贴板。
+     * 优先 Clipboard API；不可用或被拒绝时只降级一次旧式选区复制。
+     * 只返回是否成功，不抛含原文的错误，避免调用方把密钥带进界面或日志。
+     */
+    async function copyTextToClipboard(text) {
+      const clipboard = globalThis.navigator?.clipboard
+      if (clipboard != null && typeof clipboard.writeText === 'function') {
+        try {
+          await clipboard.writeText(text)
+          return true
+        } catch {
+          // 权限或焦点限制下继续尝试旧式复制；失败由调用方给统一反馈。
+        }
+      }
+      if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false
+      const textarea = document.createElement('textarea')
+      textarea.value = text
+      textarea.setAttribute('readonly', '')
+      textarea.setAttribute('spellcheck', 'false')
+      textarea.setAttribute('autocomplete', 'off')
+      textarea.setAttribute('autocapitalize', 'off')
+      textarea.tabIndex = -1
+      // 移到视口外且不可交互，避免复制瞬间遮挡界面或抢走键盘焦点。
+      textarea.style.position = 'fixed'
+      textarea.style.left = '-9999px'
+      textarea.style.top = '0'
+      textarea.style.opacity = '0'
+      textarea.style.pointerEvents = 'none'
+      const activeElement = document.activeElement
+      let copied = false
+      try {
+        document.body.appendChild(textarea)
+        textarea.focus()
+        textarea.select()
+        copied = document.execCommand('copy') === true
+      } catch {
+        copied = false
+      } finally {
+        // 先清掉节点里的明文再移除，避免复制失败后密钥残留在隐藏 DOM 中。
+        textarea.value = ''
+        textarea.remove()
+        try {
+          if (activeElement !== null && typeof activeElement?.focus === 'function' && activeElement.isConnected !== false) {
+            activeElement.focus({ preventScroll: true })
+          }
+        } catch {
+          // 焦点恢复失败不能把已经成功的剪贴板写入改判为失败。
+        }
+      }
+      return copied
+    }
+
+    /**
+     * 在点击的同步调用栈内启动异步剪贴板写入。
+     * ClipboardItem 接受 Promise<Blob>，浏览器可把异步取到的值绑定到本次用户手势，
+     * 避免 Safari 等环境在 await 后丢失用户激活。返回 null 表示当前环境不支持。
+     */
+    function writeTextPromiseToClipboard(valuePromise) {
+      const clipboard = globalThis.navigator?.clipboard
+      if (
+        clipboard == null
+        || typeof clipboard.write !== 'function'
+        || typeof globalThis.ClipboardItem !== 'function'
+      ) return null
+      try {
+        const item = new globalThis.ClipboardItem({
+          'text/plain': valuePromise.then(value => new Blob([value], { type: 'text/plain' })),
+        })
+        return clipboard.write([item])
+      } catch {
+        return null
+      }
+    }
+
+    /**
+     * 按用户手势取值的完整写入流程。
+     * 先尝试 ClipboardItem 的同步手势路径；不可用或失败时，再用已取回的原文
+     * 走 writeText/旧式复制。任何分支都只返回布尔值，不向外抛含原文的错误。
+     */
+    async function copyFetchedTextToClipboard(fetchValue) {
+      let valuePromise
+      try {
+        valuePromise = Promise.resolve(fetchValue())
+      } catch {
+        return false
+      }
+      const gestureWrite = writeTextPromiseToClipboard(valuePromise)
+      if (gestureWrite !== null) {
+        try {
+          await gestureWrite
+          return true
+        } catch {
+          // 权限、平台限制或取值失败时继续走回退，不重复请求。
+        }
+      }
+      try {
+        const value = await valuePromise
+        if (typeof value !== 'string' || value.length === 0) return false
+        return await copyTextToClipboard(value)
+      } catch {
+        return false
+      }
+    }
+
     /** 16px 线性图标集:path 是 24 视窗的描边路径。 */
     const ICON_PATHS = {
       use: 'M5 12l5 5L20 7',
+      copy: 'M9 9h10v10H9zM15 9V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h4',
       rename: 'M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4',
       trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6',
       plus: 'M12 5v14M5 12h14',
@@ -239,7 +345,8 @@ window.__ModuleLoader__.load({
         onClick: props.onClick,
         disabled: props.disabled,
         title: props.title,
-        'aria-label': props.title,
+        'aria-label': props.ariaLabel ?? props.title,
+        'aria-busy': props.busy === true ? 'true' : undefined,
         onMouseDown: props.onMouseDown,
         style: {
           display: 'inline-flex',
@@ -1215,6 +1322,12 @@ window.__ModuleLoader__.load({
       const [quotas, setQuotas] = useState({})
       /** 正在刷新的密钥 id。 */
       const [refreshingKey, setRefreshingKey] = useState(null)
+      /** 正在复制取值的密钥 id；同一时刻只允许一个复制任务。 */
+      const [copyingKey, setCopyingKey] = useState(null)
+      /** 复制结果反馈：{ keyId, ok }；只记录行与成败，不保存密钥值。 */
+      const [copyFeedback, setCopyFeedback] = useState(null)
+      const copyTimerRef = useRef(null)
+      const copyInFlight = useRef(false)
       /** 密钥列表已渲染条数:分页展示,滚动触底时追加一页。 */
       const [visibleKeyCount, setVisibleKeyCount] = useState(KEY_PAGE_SIZE)
       /** 是否展开显示无效密钥。默认收起:失效密钥会把列表撑满。 */
@@ -1230,13 +1343,21 @@ window.__ModuleLoader__.load({
        * 避免为此加 effect。
        */
       const deleteAnchorRefs = useRef({})
+      /** 复制按钮锚点:失败提示必须 portal 到 body,不能挤进按钮组或随列表被裁切。 */
+      const copyAnchorRefs = useRef({})
       const mounted = useRef(true)
       // 卸载守卫:挂载时复位为 true,卸载时置 false。
       // 只在 cleanup 里置 false 是不够的——React 18 StrictMode 会"挂载→卸载→再挂载",
       // 第二次挂载后 mounted.current 会一直停在 false,面板从此不再更新。
       useEffect(() => {
         mounted.current = true
-        return () => { mounted.current = false }
+        return () => {
+          mounted.current = false
+          if (copyTimerRef.current !== null) {
+            clearTimeout(copyTimerRef.current)
+            copyTimerRef.current = null
+          }
+        }
       }, [])
 
       const run = useCallback(async (fn) => {
@@ -1269,6 +1390,45 @@ window.__ModuleLoader__.load({
         if (next.focus) setProvider(next.focus)
         return next
       })
+
+      const clearCopyFeedback = useCallback(() => {
+        if (copyTimerRef.current !== null) {
+          clearTimeout(copyTimerRef.current)
+          copyTimerRef.current = null
+        }
+        setCopyFeedback(null)
+      }, [])
+
+      const copyKeyValue = async (key) => {
+        if (copyInFlight.current || busy || key.valueMissing) return
+        copyInFlight.current = true
+        setCopyingKey(key.id)
+        clearCopyFeedback()
+        let feedback = { keyId: key.id, ok: false }
+        try {
+          const copied = await copyFetchedTextToClipboard(() => (
+            api('copyKey', { provider, keyId: key.id }).then(payload => {
+              if (typeof payload.value !== 'string' || payload.value.length === 0) {
+                throw new Error('密钥值缺失')
+              }
+              return payload.value
+            })
+          ))
+          feedback = { keyId: key.id, ok: copied }
+        } catch {
+          // 兜底保持失败反馈；不记录或回显可能携带原文的异常。
+          feedback = { keyId: key.id, ok: false }
+        } finally {
+          copyInFlight.current = false
+          if (mounted.current) setCopyingKey(current => current === key.id ? null : current)
+        }
+        if (!mounted.current) return
+        setCopyFeedback(feedback)
+        copyTimerRef.current = setTimeout(() => {
+          copyTimerRef.current = null
+          if (mounted.current) setCopyFeedback(null)
+        }, feedback.ok ? 1500 : 2000)
+      }
 
       useEffect(() => {
         run(() => api('getState'))
@@ -1422,7 +1582,7 @@ window.__ModuleLoader__.load({
         content)
       }
 
-      // 密钥列表:每行 = 名称 + 余额 + 生效中/限流标签 + 按钮组(圆环/使用/改名/删除)
+      // 密钥列表:每行 = 名称 + 余额 + 生效中/限流标签 + 按钮组(圆环/使用/复制/改名/删除)
       // 分页:只把前 visibleKeyCount 条交给渲染。allKeys/invalidKeys/listedKeys
       // 在上面统一派生(分页与折叠行共用),这里只做切片。
       const visibleKeys = listedKeys.slice(0, visibleKeyCount)
@@ -1518,11 +1678,35 @@ window.__ModuleLoader__.load({
             primary: true,
             onClick: () => act('activateKey', { keyId: key.id }),
           })
+          const copyState = copyFeedback?.keyId === key.id ? copyFeedback : null
+          const copyAnchor = copyAnchorRefs.current[key.id] ??= React.createRef()
+          const copyButton = h(IconButton, {
+            icon: copyState === null ? 'copy' : (copyState.ok ? 'check' : 'close'),
+            title: copyState === null
+              ? t('copyKey')
+              : (copyState.ok ? t('copySuccess') : t('copyFailed')),
+            ariaLabel: t('copyKey'),
+            danger: copyState?.ok === false,
+            disabled: busy || key.valueMissing || (copyingKey !== null && copyingKey !== key.id),
+            busy: copyingKey === key.id,
+            buttonRef: copyAnchor,
+            onClick: () => copyKeyValue(key),
+          })
           const renameButton = h(IconButton, {
             icon: 'rename',
             title: t('rename'),
             onClick: () => { setRenaming(key.id); setRenameValue(key.alias) },
           })
+          const copyFailure = copyState?.ok === false
+            ? h(Popover, {
+              anchorRef: copyAnchor,
+              narrow,
+              minWidth: 80,
+              onClose: clearCopyFeedback,
+            }, h('span', {
+              style: { color: STATUS_COLOR.error, whiteSpace: 'nowrap' },
+            }, t('copyFailed')))
+            : null
           // 删除确认弹层的锚点:portal 后要靠它实测坐标,不能用行内相对定位。
           const deleteAnchor = deleteAnchorRefs.current[key.id] ??= React.createRef()
           const deleteConfirm = confirmDelete === key.id
@@ -1548,7 +1732,7 @@ window.__ModuleLoader__.load({
           })
           const buttons = h('div', {
             style: { display: 'inline-flex', alignItems: 'center', gap: 2, flex: 'none' },
-          }, ring, useButton, renameButton, deleteConfirm, deleteButton)
+          }, ring, useButton, copyButton, renameButton, copyFailure, deleteConfirm, deleteButton)
           return h('div', { key: key.id, style: rowStyle },
             nameLabel,
             balanceLabel,
@@ -1889,6 +2073,24 @@ window.__ModuleLoader__.load({
       children.push(headerBlock)
       if (errorBlock) children.push(errorBlock)
       children.push(tabBar)
+      // 读屏播报区必须常驻挂载:动态插入的空节点再填字,部分读屏器不会播报。
+      children.push(h('span', {
+        role: 'status',
+        'aria-live': 'polite',
+        style: {
+          position: 'absolute',
+          width: 1,
+          height: 1,
+          padding: 0,
+          margin: -1,
+          overflow: 'hidden',
+          clip: 'rect(0, 0, 0, 0)',
+          whiteSpace: 'nowrap',
+          border: 0,
+        },
+      }, copyFeedback === null
+        ? ''
+        : (copyFeedback.ok ? t('copySuccess') : t('copyFailed'))))
       if (state === null) {
         children.push(h('div', { style: { opacity: 0.7 } }, t('loading')))
       } else {
@@ -2695,6 +2897,9 @@ window.__ModuleLoader__.load({
         batchFailedLine: '第 {line} 行:{reason}',
         aliasPlaceholder: '名称',
         activate: '使用',
+        copyKey: '复制密钥',
+        copySuccess: '已复制',
+        copyFailed: '复制失败',
         rename: '改名',
         delete: '删除',
         removeProvider: '取消纳管',
@@ -2792,6 +2997,9 @@ window.__ModuleLoader__.load({
         batchFailedLine: 'Line {line}: {reason}',
         aliasPlaceholder: 'Name',
         activate: 'Use',
+        copyKey: 'Copy key',
+        copySuccess: 'Copied',
+        copyFailed: 'Copy failed',
         rename: 'Rename',
         delete: 'Delete',
         removeProvider: 'Unmanage',

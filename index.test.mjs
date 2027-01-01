@@ -1176,6 +1176,104 @@ test('index.js:重复的密钥值被拒绝', async () => {
   })
 })
 
+test('index.js:copyKey 按需返回单把密钥原文且不进入列表状态', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withAdoptableProvider(ctx, credentials)
+    const api = apiOf(ctx, disposers)
+
+    await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+    const secret = '  sk-copy-exact-value  '
+    const added = await api({ action: 'addKey', provider: 'minimax-cn', value: secret })
+    const second = added.providers[0].keys.find(key => key.alias === 'Key_2')
+    assert.notEqual(second, undefined)
+
+    const beforeState = await api({ action: 'getState' })
+    const beforeCredentials = new Map(credentials)
+    const statePath = join(dir, 'key-managment-state.json')
+    const diskBefore = await readFile(statePath, 'utf8')
+    const copied = await api({ action: 'copyKey', provider: 'minimax-cn', keyId: second.id })
+
+    assert.equal(copied.ok, true)
+    assert.equal(copied.value, secret)
+    assert.deepEqual(await api({ action: 'getState' }), beforeState)
+    assert.deepEqual(new Map(credentials), beforeCredentials)
+    assert.equal(await readFile(statePath, 'utf8'), diskBefore)
+    const secretToken = secret.trim()
+    assert.equal(JSON.stringify(beforeState).includes(secretToken), false)
+    assert.equal(diskBefore.includes(secretToken), false)
+  })
+})
+
+test('index.js:copyKey 拒绝参数缺失、密钥不存在与凭据不可读', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withAdoptableProvider(ctx, credentials)
+    const api = apiOf(ctx, disposers)
+
+    await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+    const secret = 'sk-copy-unreadable'
+    const added = await api({ action: 'addKey', provider: 'minimax-cn', value: secret })
+    const second = added.providers[0].keys.find(key => key.alias === 'Key_2')
+
+    const missingProvider = await api({ action: 'copyKey', keyId: second.id })
+    assert.equal(missingProvider.ok, false)
+    assert.match(missingProvider.error, /缺少 provider 或 keyId/)
+    const missingKeyId = await api({ action: 'copyKey', provider: 'minimax-cn' })
+    assert.equal(missingKeyId.ok, false)
+    assert.match(missingKeyId.error, /缺少 provider 或 keyId/)
+    const unmanaged = await api({ action: 'copyKey', provider: 'not-managed', keyId: 'missing-key' })
+    assert.equal(unmanaged.ok, false)
+    assert.match(unmanaged.error, /尚未纳管/)
+    const missingKey = await api({ action: 'copyKey', provider: 'minimax-cn', keyId: 'missing-key' })
+    assert.equal(missingKey.ok, false)
+    assert.match(missingKey.error, /密钥不存在/)
+
+    const secretToken = secret.trim()
+    for (const response of [missingProvider, missingKeyId, unmanaged, missingKey]) {
+      assert.equal(JSON.stringify(response).includes(secretToken), false)
+    }
+
+    const disk = JSON.parse(await readFile(join(dir, 'key-managment-state.json'), 'utf8'))
+    const persisted = disk.providers['minimax-cn'].keys.find(key => key.id === second.id)
+    credentials.delete(persisted.ref)
+    const unreadable = await api({ action: 'copyKey', provider: 'minimax-cn', keyId: second.id })
+    assert.equal(unreadable.ok, false)
+    assert.match(unreadable.error, /密钥的值已不可读/)
+    assert.equal(JSON.stringify(unreadable).includes(secretToken), false)
+  })
+})
+
+test('index.js:copyKey 对无效但凭据仍可读的密钥照常返回', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const statePath = join(dir, 'key-managment-state.json')
+    const secret = 'sk-invalid-readable'
+    const first = mockCtx(disposers)
+    withAdoptableProvider(first.ctx, first.credentials)
+    const firstApi = apiOf(first.ctx, disposers)
+    await firstApi({ action: 'adoptProvider', provider: 'minimax-cn' })
+    await firstApi({ action: 'addKey', provider: 'minimax-cn', value: secret })
+    const savedCredentials = new Map(first.credentials)
+    for (const dispose of disposers.splice(0).reverse()) dispose()
+
+    const disk = JSON.parse(await readFile(statePath, 'utf8'))
+    const persisted = disk.providers['minimax-cn'].keys.find(key => key.alias === 'Key_2')
+    persisted.health = 'invalid'
+    await writeFile(statePath, JSON.stringify(disk), 'utf8')
+
+    const second = mockCtx(disposers)
+    for (const [ref, value] of savedCredentials) second.credentials.set(ref, value)
+    withAdoptableProvider(second.ctx, second.credentials)
+    const secondApi = apiOf(second.ctx, disposers)
+
+    const copied = await secondApi({ action: 'copyKey', provider: 'minimax-cn', keyId: persisted.id })
+    assert.equal(copied.ok, true)
+    assert.equal(copied.value, secret)
+    const state = await secondApi({ action: 'getState' })
+    assert.equal(state.providers[0].keys.find(key => key.id === persisted.id).health, 'invalid')
+  })
+})
+
 test('index.js:测试不会写进真实 profile 目录', async () => {
   // 回归护栏:状态文件路径必须落在临时目录,否则会用 mock 凭据
   // 冲掉真实 profile 里的密钥健康状态。

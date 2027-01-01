@@ -29,7 +29,7 @@
     "./icon": "./icon.svg"
   },
   "scripts": {
-    "test": "node --test --test-timeout=30000 core.test.mjs quota.test.mjs index.test.mjs timer.test.mjs backup.test.mjs theme.test.mjs popover.test.mjs"
+    "test": "node --test --test-timeout=30000 core.test.mjs quota.test.mjs index.test.mjs timer.test.mjs backup.test.mjs theme.test.mjs popover.test.mjs copy.test.mjs"
   },
   "files": [
     "index.js",
@@ -43,6 +43,7 @@
     "backup.test.mjs",
     "theme.test.mjs",
     "popover.test.mjs",
+    "copy.test.mjs",
     "quota-bridge.js",
     "quota/**/*.js",
     "quota/NOTICE.md",

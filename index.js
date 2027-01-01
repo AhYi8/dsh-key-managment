@@ -915,6 +915,16 @@ export function apply(ctx, config) {
     return view(provider)
   }
 
+  /** 复制用:按需读取单把池内密钥的原文,不修改任何状态。 */
+  async function readKeyValue(provider, keyId) {
+    const record = requireRecord(provider)
+    const key = record.keys.find(entry => entry.id === keyId)
+    if (key === undefined) throw new Error('密钥不存在')
+    const value = hitValue(await safeResolve(key.ref))
+    if (value === undefined) throw new Error('该密钥的值已不可读(可能被外部删除)')
+    return { ok: true, value }
+  }
+
   /**
    * 轮换的实际实现(不加锁)。
    *
@@ -1495,6 +1505,9 @@ export function apply(ctx, config) {
       case 'activateKey':
         if (!provider || !keyId) throw new Error('缺少 provider 或 keyId')
         return activate(provider, keyId)
+      case 'copyKey':
+        if (!provider || !keyId) throw new Error('缺少 provider 或 keyId')
+        return readKeyValue(provider, keyId)
       case 'renameKey':
         if (!provider || !keyId || alias === undefined) throw new Error('缺少 provider、keyId 或 alias')
         return renameKey(provider, keyId, alias)
