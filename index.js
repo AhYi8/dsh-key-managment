@@ -58,6 +58,7 @@ import {
   pickProbeTarget,
   pruneProbeQueue,
   requeueProbe,
+  resolveActiveKeyOf,
   restoreProbeQueue,
   projectProvider,
   settleKeyHealth,
@@ -170,6 +171,14 @@ export function apply(ctx, config) {
   let mutationTail = Promise.resolve()
   /** 余额探测:快照存储(cache 兼做 TTL 判定)+ 在途去重,键为 provider\u0000keyId。 */
   const quotaStore = new Map()
+  /**
+   * 最近一次探测结果(含 error/unsupported),仅驻内存、不落盘。
+   *
+   * quotaStore 只保存成功快照供历史展示;输入框按钮需要知道当前密钥最近一次
+   * 探测到底成功还是失败,所以单独记录最近尝试结果。重启后没有该记录时,
+   * quotaEntry 回落到 quotaStore 中持久化的成功快照。
+   */
+  const quotaLastAttempts = new Map()
   const quotaInflight = new Map()
   /** 余额快照的持久化文件路径:与状态文件分开,避免互相干扰。 */
   const quotaPath = join(dirname(statePath), 'key-managment-quota.json')
@@ -332,7 +341,8 @@ export function apply(ctx, config) {
   }
 
   function recordOf(provider) {
-    return state.providers[provider]
+    // 只认自有属性:__proto__ / constructor 等原型链键不能被当成已纳管供应商。
+    return Object.hasOwn(state.providers, provider) ? state.providers[provider] : undefined
   }
 
   /**
@@ -509,7 +519,16 @@ export function apply(ctx, config) {
    * 被取消、卸载或状态已失效的迟到响应因此不会污染内存与快照文件。
    */
   function commitQuotaSnapshot(cacheKey, payload) {
-    if (payload?.status === 'ok') quotaStore.set(cacheKey, payload)
+    if (payload === null || typeof payload !== 'object' || typeof payload.status !== 'string') return
+    // 最近一次尝试无论成功失败都要记录,供输入框按钮区分“待探测”和“探测失败”。
+    quotaLastAttempts.set(cacheKey, payload)
+    if (payload.status === 'ok') quotaStore.set(cacheKey, payload)
+  }
+
+  /** 清掉一把密钥的额度缓存与最近尝试结果(删除密钥/移除供应商/恢复备份时成对清理)。 */
+  function forgetQuota(cacheKey) {
+    quotaStore.delete(cacheKey)
+    quotaLastAttempts.delete(cacheKey)
   }
 
   async function persistQuotaIfChanged(cacheKey, previousSnapshot) {
@@ -526,6 +545,58 @@ export function apply(ctx, config) {
       quotas[key.id] = quotaStore.get(`${provider}\u0000${key.id}`) ?? null
     }
     return { ok: true, provider, quotas }
+  }
+
+  /**
+   * 输入框额度按钮的只读查询:返回指定供应商当前生效密钥的展示元数据与快照。
+   *
+   * 不主动探测、不写状态,避免每次轮询都打厂商接口;探测由后台工作器或
+   * 客户端按需调用 quotaKey 完成。状态枚举供客户端自门控:
+   * - unmanaged:该供应商未纳入本插件
+   * - disabled:插件配置关闭了余额探测
+   * - unsupported:没有匹配的额度适配器
+   * - no-key:尚无生效密钥指针
+   * - unknown:原凭据当前值不在池内(或读取等待期间记录被替换)
+   * - pending:已有生效密钥但本进程尚未探测出结果
+   * - ok / error:最近一次探测结果就绪,payload 随响应下发;
+   *   error 来自仅驻内存的最近尝试记录,不会覆盖持久化的历史成功快照
+   */
+  async function quotaEntryFor(provider) {
+    const record = recordOf(provider)
+    if (record === undefined) return { ok: true, status: 'unmanaged', provider, checkedAt: Date.now() }
+    const base = {
+      ok: true,
+      provider,
+      // 服务端判定时刻:客户端用它区分“本地刚探测到的新结果”与“恢复备份/清理后的权威空态”。
+      checkedAt: Date.now(),
+      displayName:
+        typeof record.displayName === 'string' && record.displayName !== ''
+          ? record.displayName
+          : provider,
+    }
+    if (live(config, 'quotaProbe', true) !== true) return { ...base, status: 'disabled' }
+    if (quotaAdapterIdOf(provider) === undefined) return { ...base, status: 'unsupported' }
+    const { digests, current } = await digestSnapshot(record)
+    // await 期间供应商可能被移除或整体替换:重新定位活记录,不能把旧对象的结果下发。
+    const liveRecord = recordOf(provider)
+    if (liveRecord === undefined) return { ok: true, status: 'unmanaged', provider }
+    if (liveRecord !== record) return { ...base, status: 'pending' }
+    const resolved = resolveActiveKeyOf(record, digests, current)
+    // 原引用当前值与池内任何一把都不匹配:宁可不显示,也不能拿记账指针指向的旧密钥顶替。
+    if (resolved.unknown) return { ...base, status: 'unknown' }
+    const keyId = resolved.activeKeyId
+    const key = typeof keyId === 'string' && keyId !== ''
+      ? record.keys.find(entry => entry?.id === keyId)
+      : undefined
+    if (key === undefined) return { ...base, status: 'no-key' }
+    const withKey = { ...base, keyId: key.id, alias: key.alias, checkedAt: Date.now() }
+    const cacheKey = `${provider}\u0000${key.id}`
+    // 先看最近一次探测结果(可能是错误);没有进程内尝试记录时回落到持久化的成功快照。
+    const payload = quotaLastAttempts.get(cacheKey) ?? quotaStore.get(cacheKey)
+    if (payload === undefined) return { ...withKey, status: 'pending' }
+    if (payload.status === 'ok') return { ...withKey, status: 'ok', payload }
+    if (payload.status === 'error') return { ...withKey, status: 'error', payload }
+    return { ...withKey, status: 'unsupported' }
   }
 
   /**
@@ -551,7 +622,7 @@ export function apply(ctx, config) {
     // 密钥可能在 await 期间被删除:删除路径先清过快照,晚到的探测结果必须及时清掉,
     // 否则孤儿条目会随快照文件永久残留。清理后仍走一次变化判定以修正磁盘。
     if (liveKeyOf(provider, keyId) === undefined) {
-      quotaStore.delete(cacheKey)
+      forgetQuota(cacheKey)
       if (!disposed) await persistQuotaIfChanged(cacheKey, previousSnapshot)
       return false
     }
@@ -1253,7 +1324,22 @@ export function apply(ctx, config) {
     const record = requireRecord(provider)
     const value = hitValue(await safeResolve(record.keyRef))
     if (value === undefined) throw new Error('原始引用当前没有值')
-    return addKey(provider, value)
+    const createdRefs = []
+    const reason = await addKeyEntry(record, value, undefined, createdRefs)
+    if (reason !== null) throw new Error(reason)
+    const liveRecord = requireRecord(provider)
+    const added = liveRecord.keys.find(entry => entry.ref === createdRefs[0])
+    const previousActive = liveRecord.activeKeyId
+    // 一键纳管的正是原引用正在生效的值:同步记账指针,后续轮换/视图/额度查询都以它为准。
+    if (added !== undefined) liveRecord.activeKeyId = added.id
+    try {
+      await persistWithCompensation(record, createdRefs)
+    } catch (error) {
+      const currentRecord = recordOf(provider)
+      if (currentRecord !== undefined) currentRecord.activeKeyId = previousActive
+      throw error
+    }
+    return view(provider)
   }
 
   async function renameKey(provider, keyId, alias) {
@@ -1287,7 +1373,7 @@ export function apply(ctx, config) {
     const liveIndex = liveRecord.keys.findIndex(entry => entry.id === keyId)
     if (liveIndex >= 0) liveRecord.keys.splice(liveIndex, 1)
     // 同步清掉余额快照:否则残留条目随 view 永久下发,无界增长(审查 P2-1)。
-    quotaStore.delete(`${provider}\u0000${key.id}`)
+    forgetQuota(`${provider}\u0000${key.id}`)
     try {
       await ctx.credentials.unset(key.ref)
     } catch {
@@ -1308,7 +1394,7 @@ export function apply(ctx, config) {
     try {
       for (const key of record.keys) {
         // 余额快照一并清掉(审查 P2-1)。
-        quotaStore.delete(`${provider}\u0000${key.id}`)
+        forgetQuota(`${provider}\u0000${key.id}`)
         try {
           await ctx.credentials.unset(key.ref)
         } catch {
@@ -1369,14 +1455,15 @@ export function apply(ctx, config) {
     if (live(config, 'quotaProbe', true) !== true) {
       throw new Error('余额探测已在插件配置中关闭')
     }
-    // 基线在 force 删缓存之前捕获:强刷结果与之前相同也不必重写快照文件。
+    // 基线在探测之前捕获:强刷结果与之前相同也不必重写快照文件。
     const cacheKey = `${provider}\u0000${keyId}`
     const previousSnapshot = quotaStore.get(cacheKey)
-    if (force) quotaStore.delete(cacheKey)
+    // 强制刷新不再先删旧快照:probeKey(force=true) 本就绕过 TTL,
+    // 探测失败时保留旧成功快照供历史展示,输入框按钮通过最近尝试记录看到 error。
     const payload = await probeKey(ctx, record, key, profileOf(provider), quotaStore, quotaInflight, force === true)
     // 探测期间密钥可能已被删除:迟到响应不得把快照重新写回已不存在的条目。
     if (liveKeyOf(provider, keyId) === undefined) {
-      quotaStore.delete(cacheKey)
+      forgetQuota(cacheKey)
       await persistQuotaIfChanged(cacheKey, previousSnapshot)
       return { ok: true, payload }
     }
@@ -1520,6 +1607,9 @@ export function apply(ctx, config) {
       case 'quotaProvider':
         if (!provider) throw new Error('缺少 provider')
         return quotaFor(provider)
+      case 'quotaEntry':
+        if (!provider) throw new Error('缺少 provider')
+        return quotaEntryFor(provider)
       case 'setRotation':
         if (!provider) throw new Error('缺少 provider')
         return setRotation(provider, {
@@ -1965,6 +2055,8 @@ export function apply(ctx, config) {
         quotaStore.clear()
         await persistQuota()
       }
+      // 最近尝试结果同样是旧池的缓存,恢复后一律作废(即使此前没有成功快照)。
+      quotaLastAttempts.clear()
       for (const warning of plan.warnings) ctx.logger.warn(`恢复备份: ${warning}`)
       // 恢复只替换了 state.providers,内存目录里的 managed 还是恢复前的旧值:
       // 徽标读新状态显示"已纳入管理",可纳管列表却按旧标记把同一批供应商

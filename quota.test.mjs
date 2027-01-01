@@ -1321,3 +1321,144 @@ test('客户端配额展示模型:混合钱包、带比例余额、Unlimited 与
   assert.match(source, /primary\?\.name \?\? props\.t\('quota'\)/)
   assert.match(source, /\(display\?\.windows \?\? \[\]\)\.map/)
 })
+
+test('客户端输入框额度按钮:按剩余比例分档并覆盖纯余额、无比例与错误负载', async () => {
+  const source = (await readFile(new URL('./client.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
+  const extract = (name) => {
+    const start = source.indexOf(`    function ${name}(`)
+    assert.notEqual(start, -1, `client.js 缺少 ${name}`)
+    const end = source.indexOf('\n    }\n', start)
+    assert.notEqual(end, -1, `${name} 函数体未闭合`)
+    return source.slice(start, end + '\n    }'.length)
+  }
+  const factory = new Function(
+    `${extract('windowDisplayOf')}\n${extract('quotaDisplayOf')}\n${extract('formatAmount')}\n`
+    + `${extract('quotaToneOf')}\n${extract('quotaBarViewOf')}\n`
+    + 'return { quotaBarViewOf }')
+  const { quotaBarViewOf } = factory()
+  const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} ≉ ${expected}`)
+
+  // 1) 套餐型剩余 70%:绿色、填充 0.7、提示值保留百分号。
+  const healthy = quotaBarViewOf({ status: 'ok', windows: [{ tier: 'five_hour', usedPercent: 30 }] })
+  assert.equal(healthy.kind, 'ok')
+  assert.equal(healthy.tone, 'ok')
+  assert.equal(healthy.figureKind, 'ratio')
+  close(healthy.fill, 0.7)
+  assert.equal(healthy.figure, '70%')
+
+  // 2) 分档边界:剩余 60% 仍为黄,20% 仍为黄,低于 20% 转红;耗尽时弧长为 0。
+  assert.equal(quotaBarViewOf({ status: 'ok', windows: [{ tier: 'five_hour', usedPercent: 40 }] }).tone, 'warn')
+  assert.equal(quotaBarViewOf({ status: 'ok', windows: [{ tier: 'five_hour', usedPercent: 80 }] }).tone, 'warn')
+  const red = quotaBarViewOf({ status: 'ok', windows: [{ tier: 'five_hour', usedPercent: 80.1 }] })
+  assert.equal(red.tone, 'error')
+  assert.equal(red.figure, '19.9%')
+  const exhausted = quotaBarViewOf({ status: 'ok', windows: [{ tier: 'five_hour', usedPercent: 100 }] })
+  assert.equal(exhausted.tone, 'error')
+  assert.equal(exhausted.fill, 0)
+  assert.equal(exhausted.figure, '0%')
+
+  // 3) 纯余额:有钱时画满中性环,归零时标红;提示值是带币种符号的金额。
+  const balance = quotaBarViewOf({ status: 'ok', windows: [{ tier: 'balance', remainingValue: 25, unit: 'usd' }] })
+  assert.equal(balance.tone, 'neutral')
+  assert.equal(balance.fill, 1)
+  assert.equal(balance.figureKind, 'amount')
+  assert.equal(balance.figure, '$25.00')
+  const emptyBalance = quotaBarViewOf({ status: 'ok', windows: [{ tier: 'balance', remainingValue: 0, unit: 'cny' }] })
+  assert.equal(emptyBalance.tone, 'error')
+  assert.equal(emptyBalance.fill, 0)
+  assert.equal(emptyBalance.figure, '¥0.00')
+
+  // 4) 成功但无数值窗口(Unlimited):不伪造满环,保留名称作为提示。
+  const unlimited = quotaBarViewOf({ status: 'ok', windows: [{ tier: 'other', name: 'Unlimited' }] })
+  assert.equal(unlimited.tone, 'neutral')
+  assert.equal(unlimited.fill, 0)
+  assert.equal(unlimited.figureKind, 'name')
+  assert.equal(unlimited.figure, 'Unlimited')
+
+  // 5) 错误负载保留错误态给触发器着色;未探测/不支持返回 undefined(按钮隐藏)。
+  const failed = quotaBarViewOf({ status: 'error', error: { kind: 'auth', message: 'HTTP 401' } })
+  assert.equal(failed.kind, 'error')
+  assert.equal(failed.tone, 'error')
+  assert.equal(failed.fill, 0)
+  assert.equal(failed.figure, undefined)
+  assert.equal(quotaBarViewOf({ status: 'unsupported' }), undefined)
+  assert.equal(quotaBarViewOf(null), undefined)
+})
+
+test('客户端输入框额度按钮:状态映射与乱序响应合并遵守 fetchedAt 单调裁决', async () => {
+  const source = (await readFile(new URL('./client.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
+  const extract = (name) => {
+    const start = source.indexOf(`    function ${name}(`)
+    assert.notEqual(start, -1, `client.js 缺少 ${name}`)
+    const end = source.indexOf('\n    }\n', start)
+    assert.notEqual(end, -1, `${name} 函数体未闭合`)
+    return source.slice(start, end + '\n    }'.length)
+  }
+  const factory = new Function(
+    `${extract('quotaPayloadStatus')}\n${extract('mergeQuotaEntryView')}\n${extract('mergeLocalQuotaResult')}\n`
+    + 'return { quotaPayloadStatus, mergeQuotaEntryView, mergeLocalQuotaResult }')
+  const { quotaPayloadStatus, mergeQuotaEntryView, mergeLocalQuotaResult } = factory()
+
+  // 状态映射:已知负载状态透传,未知形状保留旧状态不误改展示。
+  assert.equal(quotaPayloadStatus({ status: 'ok' }, 'pending'), 'ok')
+  assert.equal(quotaPayloadStatus({ status: 'error' }, 'ok'), 'error')
+  assert.equal(quotaPayloadStatus({ status: 'unsupported' }, 'ok'), 'unsupported')
+  assert.equal(quotaPayloadStatus({}, 'pending'), 'pending')
+  assert.equal(quotaPayloadStatus(null, 'error'), 'error')
+
+  // 只读轮询较旧(或没有负载)时,保留本地较新的负载与状态,不倒退。
+  const localOk = { provider: 'p', keyId: 'k1', status: 'ok', payload: { status: 'ok', fetchedAt: 200 } }
+  const staleHost = { provider: 'p', keyId: 'k1', status: 'ok', payload: { status: 'ok', fetchedAt: 100 } }
+  const newerHost = { provider: 'p', keyId: 'k1', status: 'ok', payload: { status: 'ok', fetchedAt: 300 } }
+  assert.equal(mergeQuotaEntryView(localOk, staleHost).payload.fetchedAt, 200)
+  assert.equal(mergeQuotaEntryView(localOk, newerHost).payload.fetchedAt, 300)
+  assert.equal(mergeQuotaEntryView(localOk, { provider: 'p', keyId: 'k1', status: 'pending' }).payload.fetchedAt, 200,
+    '宿主暂时无快照时不得抹掉本地刚拿到的负载')
+  assert.equal(mergeQuotaEntryView(localOk, { provider: 'p', keyId: 'k1', status: 'pending', checkedAt: 250 }).payload, undefined,
+    '宿主在本地结果之后判定无快照(如恢复备份清空缓存)时必须以宿主权威空态为准')
+  assert.equal(mergeQuotaEntryView(localOk, { provider: 'p', keyId: 'k2', status: 'pending' }).keyId, 'k2',
+    '生效密钥切换必须接受新密钥的视图')
+  assert.equal(mergeQuotaEntryView(localOk, { provider: 'other', keyId: 'k1', status: 'pending' }).provider, 'other',
+    '供应商切换必须接受新供应商的视图')
+  assert.equal(mergeQuotaEntryView(localOk, null), localOk)
+
+  // 本地 quotaKey 结果:仅同供应商同密钥且 fetchedAt 不倒退才覆盖。
+  const newerLocal = mergeLocalQuotaResult(localOk, 'p', 'k1', { status: 'error', fetchedAt: 250 })
+  assert.equal(newerLocal.status, 'error')
+  assert.equal(newerLocal.payload.fetchedAt, 250)
+  const olderLocal = mergeLocalQuotaResult(newerLocal, 'p', 'k1', { status: 'ok', fetchedAt: 210 })
+  assert.equal(olderLocal.status, 'error', '较早到达的乱序响应不得覆盖较新的错误结果')
+  assert.equal(olderLocal.payload.fetchedAt, 250)
+  assert.equal(mergeLocalQuotaResult(localOk, 'p', 'k2', { status: 'ok', fetchedAt: 999 }), localOk,
+    '密钥已切换时旧请求结果直接丢弃')
+  assert.equal(mergeLocalQuotaResult(null, 'p', 'k1', { status: 'ok', fetchedAt: 1 }), null)
+})
+
+test('客户端输入框额度按钮:注册到输入栏槽位并跟随模型选择读取生效密钥快照', async () => {
+  const source = (await readFile(new URL('./client.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
+  // 槽位与标识:必须在输入栏右侧注册独立条目,不与既有头部入口混用。
+  assert.match(source, /function InputQuotaButton\(props\)/)
+  assert.match(source, /name: 'conversation\.input\.right'/)
+  assert.match(source, /id: 'dsh-key-managment-quota'/)
+  assert.match(source, /locale: 'dsh-key-managment'/)
+  // 供应商来源必须是模型芯片的实时选择,而不是后台密钥列表的当前项。
+  assert.match(source, /ctx\.inject\(\['modelDirectories'\]/)
+  assert.match(source, /service\.directoryFor\(sessionId\)/)
+  // 只读轮询 quotaEntry,主动刷新才调用 quotaKey;两处都必须带 provider/keyId 且支持中止。
+  assert.match(source, /api\('quotaEntry', \{ provider \}, \{ signal: controller\.signal \}\)/)
+  assert.match(source, /api\('quotaKey', \{ provider, keyId: activeKeyId, force \}, \{ signal: controller\.signal \}\)/)
+  assert.match(source, /api\('quotaKey', \{ provider, keyId: activeKeyId, force \}\)\.then\(\(result\) => \{\n\s+if \(seq !== refreshSeqRef\.current\) return/)
+  // 关闭面板后不启动 60 秒自动探测;只读轮询对隐藏状态降频到 60 秒。
+  assert.match(source, /if \(activeStatus !== 'pending' && !open\) return undefined/)
+  assert.match(source, /status === 'ok' \|\| status === 'error' \|\| status === 'pending' \? 15000 : 60000/)
+  // 渲染接线:圆环字形与窗口明细都要真正被组件使用。
+  assert.match(source, /h\(InputQuotaGlyph, \{ fill: barView\.fill \}\)/)
+  assert.match(source, /h\(QuotaWindowList, \{ display: barView\.display, t: translate \}\)/)
+  // 弹层语义与焦点:对话框角色、打开聚焦面板、Esc 归还触发按钮;触屏关闭走 pointerdown。
+  assert.match(source, /role: 'dialog'/)
+  assert.match(source, /ariaLabel: `\$\{displayName\} · \$\{translate\('quota'\)\}`/)
+  assert.match(source, /panelRef\.current\.focus|node\.focus\(\{ preventScroll: true \}\)/)
+  assert.match(source, /addEventListener\('pointerdown', close\)/)
+  // 自门控:只有成功或错误负载才显示,其他状态直接返回 null。
+  assert.match(source, /if \(!visible \|\| current === null \|\| barView === undefined\) return null/)
+})

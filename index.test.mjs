@@ -1772,3 +1772,177 @@ test('index.js:profile.baseURL 变化后适配器缓存随设置事件失效并�
     assert.equal(state.providers[0].probeWhileLimited, false)
   })
 })
+
+test('index.js:quotaEntry 只读返回生效密钥快照,失败时保留历史成功快照并报告最近错误', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withProbeProviders(ctx, credentials, [['minimax-cn', 'MiniMax CN', 'MINIMAX_CN_API_KEY']])
+    const realFetch = globalThis.fetch
+    let fetchCount = 0
+    let failNext = false
+    globalThis.fetch = async () => {
+      fetchCount += 1
+      if (failNext) return { ok: false, status: 401, json: async () => ({}) }
+      return { ok: true, status: 200, json: async () => probeBodyOf('minimax-cn') }
+    }
+    try {
+      // 探测开启但间隔调大到 1 小时:后台工作器只会在纳管时探测首把密钥一次,随后进入长等待。
+      const api = apiOf(ctx, disposers, { quotaProbe: true, fairProbeIntervalSec: 3600 })
+      const unmanaged = await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+      assert.equal(unmanaged.ok, true)
+      assert.equal(unmanaged.status, 'unmanaged')
+      assert.equal(fetchCount, 0)
+      await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+      const first = await waitUntil(async () => {
+        const entry = await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+        return entry.status === 'ok' ? entry : null
+      }, '首次后台探测完成后 quotaEntry 应返回成功快照')
+      assert.equal(first.displayName, 'MiniMax CN')
+      assert.equal(first.alias, 'Key_1')
+      assert.equal(typeof first.keyId, 'string')
+      assert.equal(first.payload.status, 'ok')
+      assert.equal(fetchCount, 1)
+      assert.doesNotMatch(JSON.stringify(first), /sk-original/, '响应不得包含池内密钥明文')
+
+      // 只读轮询不触发新请求。
+      await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+      await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+      assert.equal(fetchCount, 1, 'quotaEntry 只读查询不得触发网络探测')
+
+      // 强制刷新失败:quotaEntry 报最近错误,但历史成功快照仍保留供密钥池展示。
+      failNext = true
+      const failed = await api({ action: 'quotaKey', provider: 'minimax-cn', keyId: first.keyId, force: true })
+      assert.equal(failed.payload.status, 'error')
+      const errored = await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+      assert.equal(errored.status, 'error')
+      assert.equal(errored.keyId, first.keyId)
+      assert.equal(errored.alias, 'Key_1')
+      assert.equal(errored.payload.status, 'error')
+      assert.equal(errored.payload.error.kind, 'auth')
+      assert.equal(fetchCount, 2)
+      const afterFailure = await api({ action: 'getState' })
+      assert.equal(afterFailure.quotas[`minimax-cn/${first.keyId}`].status, 'ok', '失败刷新不得抹掉历史成功快照')
+
+      // 失败后再次成功:最近尝试回到 ok。
+      failNext = false
+      const recovered = await api({ action: 'quotaKey', provider: 'minimax-cn', keyId: first.keyId, force: true })
+      assert.equal(recovered.payload.status, 'ok')
+      const back = await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+      assert.equal(back.status, 'ok')
+      assert.equal(back.payload.status, 'ok')
+      assert.equal(fetchCount, 3)
+
+      // 切到第二把密钥:返回新密钥的待探测状态,不能沿用旧密钥快照。
+      await api({ action: 'addKey', provider: 'minimax-cn', value: 'sk-second' })
+      const state = await api({ action: 'getState' })
+      const second = state.providers[0].keys.find(key => key.alias === 'Key_2')
+      await api({ action: 'activateKey', provider: 'minimax-cn', keyId: second.id })
+      const pendingEntry = await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+      assert.equal(pendingEntry.status, 'pending')
+      assert.equal(pendingEntry.keyId, second.id)
+      assert.equal(pendingEntry.alias, 'Key_2')
+      assert.equal(pendingEntry.payload, undefined)
+      assert.equal(fetchCount, 3)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
+test('index.js:quotaEntry 按原凭据当前值解析生效密钥并覆盖外部改钥与一键纳管', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withProbeProviders(ctx, credentials, [['minimax-cn', 'MiniMax CN', 'MINIMAX_CN_API_KEY']])
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => probeBodyOf('minimax-cn') })
+    try {
+      const api = apiOf(ctx, disposers, { quotaProbe: true, fairProbeIntervalSec: 3600 })
+      await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+      await api({ action: 'addKey', provider: 'minimax-cn', value: 'sk-second' })
+      const initial = await api({ action: 'getState' })
+      const key1 = initial.providers[0].keys.find(key => key.alias === 'Key_1')
+      const key2 = initial.providers[0].keys.find(key => key.alias === 'Key_2')
+
+      let entry = await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+      assert.equal(entry.keyId, key1.id)
+      assert.equal(entry.alias, 'Key_1')
+
+      // 外部直接改成池内另一把密钥:实际生效密钥已变成 Key_2,记账指针还是 Key_1。
+      credentials.set('MINIMAX_CN_API_KEY', 'sk-second')
+      entry = await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+      assert.equal(entry.keyId, key2.id, '必须与原引用当前值匹配的池内密钥为准')
+      assert.equal(entry.alias, 'Key_2')
+
+      // 外部改成池外未知密钥:不得回落到旧指针的额度,返回 unknown 自门控隐藏。
+      credentials.set('MINIMAX_CN_API_KEY', 'sk-external-unknown')
+      entry = await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+      assert.equal(entry.status, 'unknown')
+      assert.equal(entry.keyId, undefined)
+      assert.equal(entry.alias, undefined)
+      assert.equal(entry.payload, undefined)
+      const unknownView = await api({ action: 'getState' })
+      assert.notEqual(unknownView.providers[0].unknown, null)
+
+      // 一键纳管当前未知密钥:立即成为生效密钥并同步记账指针。
+      const adopted = await api({ action: 'adoptCurrentKey', provider: 'minimax-cn' })
+      assert.equal(adopted.ok, true)
+      assert.equal(adopted.providers[0].unknown, null)
+      const newKeyId = adopted.providers[0].activeKeyId
+      assert.notEqual(newKeyId, key1.id)
+      assert.notEqual(newKeyId, key2.id)
+      assert.equal(adopted.providers[0].keys.find(key => key.id === newKeyId).alias, 'Key_3')
+      const disk = JSON.parse(await readFile(join(dir, 'key-managment-state.json'), 'utf8'))
+      assert.equal(disk.providers['minimax-cn'].activeKeyId, newKeyId, '一键纳管后记账指针必须指向新密钥')
+      entry = await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+      assert.equal(entry.keyId, newKeyId)
+      assert.equal(entry.alias, 'Key_3')
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
+test('index.js:quotaEntry 对关闭探测与原型链键返回隐藏状态', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withProbeProviders(ctx, credentials, [['minimax-cn', 'MiniMax CN', 'MINIMAX_CN_API_KEY']])
+    const api = apiOf(ctx, disposers)
+    await api({ action: 'adoptProvider', provider: 'minimax-cn' })
+    const disabled = await api({ action: 'quotaEntry', provider: 'minimax-cn' })
+    assert.equal(disabled.ok, true)
+    assert.equal(disabled.status, 'disabled')
+    assert.equal(disabled.displayName, 'MiniMax CN')
+    for (const provider of ['__proto__', 'constructor', 'toString', '   ']) {
+      const hidden = await api({ action: 'quotaEntry', provider })
+      assert.equal(hidden.ok, true)
+      assert.equal(hidden.status, 'unmanaged', `原型链键 ${provider} 不得被当作已纳管供应商`)
+    }
+    const missing = await api({ action: 'quotaEntry' })
+    assert.equal(missing.ok, false)
+  })
+})
+
+test('index.js:quotaEntry 对无适配器供应商返回 unsupported 且不发起网络请求', async () => {
+  await withTempProfile(async (dir, disposers) => {
+    const { ctx, credentials } = mockCtx(disposers)
+    withProbeProviders(ctx, credentials, [['test-unsupported-probe', '测试不支持', 'TEST_UNSUPPORTED_API_KEY']])
+    const realFetch = globalThis.fetch
+    let fetchCount = 0
+    globalThis.fetch = async () => {
+      fetchCount += 1
+      throw new Error('无适配器供应商不应发起网络请求')
+    }
+    try {
+      const api = apiOf(ctx, disposers, { quotaProbe: true, fairProbeIntervalSec: 3600 })
+      await api({ action: 'adoptProvider', provider: 'test-unsupported-probe' })
+      const unsupported = await api({ action: 'quotaEntry', provider: 'test-unsupported-probe' })
+      assert.equal(unsupported.ok, true)
+      assert.equal(unsupported.status, 'unsupported')
+      assert.equal(unsupported.displayName, '测试不支持')
+      await new Promise(resolve => setTimeout(resolve, 80))
+      assert.equal(fetchCount, 0)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})

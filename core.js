@@ -346,6 +346,29 @@ export function validateProbeConfig(patch) {
 }
 
 /**
+ * 解析供应商记录的实际生效密钥。
+ *
+ * 以原始凭据引用当前值的摘要为准(用户可能在设置页直接改过密钥);
+ * 摘要匹配不到池内任何一把时标记 unknown,仅当原引用暂无值无法比对时
+ * 才回落到记账指针 activeKeyId。视图投影与输入框额度查询共用本函数,
+ * 避免两处对“当前生效密钥”得出不同答案。
+ *
+ * @param record 纳管记录
+ * @param digests Map<poolRef, digest> 池内各凭据引用的值摘要
+ * @param current 原始引用当前值摘要与尾号;null 表示原引用无值
+ */
+export function resolveActiveKeyOf(record, digests, current) {
+  const byDigest = new Map()
+  for (const key of record.keys) {
+    const digest = digests.get(key.ref)
+    if (digest !== undefined) byDigest.set(digest, key.id)
+  }
+  const currentKeyId = current?.digest !== undefined ? byDigest.get(current.digest) ?? null : null
+  const unknown = current !== null && current !== undefined && current.digest !== undefined && currentKeyId === null
+  return { activeKeyId: currentKeyId ?? record.activeKeyId, currentKeyId, unknown }
+}
+
+/**
  * 视图投影:把池内记录投影成界面可直接渲染的形状。
  *
  * @param record 纳管记录
@@ -354,16 +377,8 @@ export function validateProbeConfig(patch) {
  * @param adapterId 该渠道解析到的额度适配器 id;undefined 表示不支持探测
  */
 export function projectProvider(record, digests, current, adapterId) {
-  const byDigest = new Map()
-  for (const key of record.keys) {
-    const digest = digests.get(key.ref)
-    if (digest !== undefined) byDigest.set(digest, key.id)
-  }
-  const currentKeyId = current?.digest !== undefined ? byDigest.get(current.digest) ?? null : null
-  const unknown = current !== null && current !== undefined && current.digest !== undefined && currentKeyId === null
+  const { activeKeyId, unknown } = resolveActiveKeyOf(record, digests, current)
   const now = Date.now()
-  // 生效密钥以"原引用当前值"为准,查不到才回落到记账指针。
-  const activeKeyId = currentKeyId ?? record.activeKeyId
   return {
     provider: record.provider,
     displayName: record.displayName,

@@ -8,7 +8,8 @@
  *   添加密钥、批量添加、立即轮换、可纳管常驻区;
  *   设置页签含自动轮换、后台探测设置(探测开关 + 探测间隔,展开平铺)、
  *   WebDAV 备份(展开平铺);
- * - 设置页供应商卡片注册"已纳入管理"徽标。
+ * - 设置页供应商卡片注册"已纳入管理"徽标;
+ * - 对话输入栏注册当前会话所选供应商的额度圆环按钮,点击展开明细并支持刷新。
  *
  * 数据走 Host 半区的同源 HTTP 路由(POST JSON),不引宿主 UI 原语包,
  * 控件按宿主主题令牌(--dsw-alias-*)自绘。
@@ -465,11 +466,13 @@ window.__ModuleLoader__.load({
           const inside = list.some(item => item?.current?.contains(event.target) === true)
           if (!inside) onClose()
         }
-        const onKey = (event) => { if (event.key === 'Escape') onClose() }
-        document.addEventListener('mousedown', close)
+        // Escape 可能已被更上层弹层消费(defaultPrevented),此时不再重复关闭当前层。
+        const onKey = (event) => { if (event.key === 'Escape' && event.defaultPrevented !== true) onClose() }
+        // pointerdown 同时覆盖鼠标、触屏与手写笔;mousedown 在触屏上并不可靠。
+        document.addEventListener('pointerdown', close)
         document.addEventListener('keydown', onKey)
         return () => {
-          document.removeEventListener('mousedown', close)
+          document.removeEventListener('pointerdown', close)
           document.removeEventListener('keydown', onKey)
         }
       }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -624,6 +627,11 @@ window.__ModuleLoader__.load({
      */
     function Popover(props) {
       const ref = useRef(null)
+      // 可选把弹层 DOM 暴露给调用方(如 dialog 首次打开聚焦),不传时行为与旧版一致。
+      const setPanelRef = (node) => {
+        ref.current = node
+        if (props.panelRef !== undefined && props.panelRef !== null) props.panelRef.current = node
+      }
       // 锚点与弹层自身都算"内部":弹层已在 body 下,只认弹层会把点锚点按钮
       // 误判成外部点击,出现"先关后开"的抖动。
       useOutside(true, [ref, props.anchorRef], props.onClose)
@@ -647,8 +655,11 @@ window.__ModuleLoader__.load({
         ? { width: `min(${minWidth}px, calc(100vw - 32px))`, minWidth: 0 }
         : null
       const node = h('div', {
-        ref,
+        ref: setPanelRef,
         [POPOVER_ATTR]: '',
+        ...(props.role !== undefined ? { role: props.role } : {}),
+        ...(props.ariaLabel !== undefined ? { 'aria-label': props.ariaLabel } : {}),
+        ...(props.role === 'dialog' ? { tabIndex: -1 } : {}),
         onClick: event => event.stopPropagation(),
         style: {
           ...(centered
@@ -690,6 +701,7 @@ window.__ModuleLoader__.load({
           // (适配器报错原文最长可到 300 字符),anywhere 才参与 min-content
           // 计算,保证无空格长串也会换行,而不是把弹层横向撑出视口。
           overflowWrap: 'anywhere',
+          ...(props.role === 'dialog' ? { outline: 'none' } : {}),
         },
       }, props.children)
       return createPortal(node, document.body)
@@ -838,11 +850,20 @@ window.__ModuleLoader__.load({
       }, text)
     }
 
-    /** 剩余额度的分档色:剩余 <10% 红、<30% 黄、否则绿。 */
+    /**
+     * 剩余额度的统一分档:与上游输入栏额度按钮同口径,
+     * 剩余 <20% 红、20%~60% 黄、>60% 绿;无比例返回中性。
+     * 密钥池圆环、输入栏圆环与明细进度条共用这一份阈值,避免同一数值变色不一致。
+     */
+    function quotaToneOf(remaining) {
+      if (remaining === undefined) return 'neutral'
+      if (remaining < 20) return 'error'
+      return remaining <= 60 ? 'warn' : 'ok'
+    }
+
+    /** 剩余额度的分档色:统一走 quotaBarToneColor,与输入栏额度按钮同色系。 */
     function remainingColor(remaining) {
-      if (remaining === undefined) return 'var(--dsw-alias-label-tertiary)'
-      if (remaining < 10) return STATUS_COLOR.error
-      return remaining < 30 ? STATUS_COLOR.warn : STATUS_COLOR.success
+      return quotaBarToneColor(quotaToneOf(remaining))
     }
 
     /** 窗口标签的中文映射。 */
@@ -1005,58 +1026,489 @@ window.__ModuleLoader__.load({
           payload === undefined
             ? h('div', { style: { opacity: 0.7 } }, props.t('quotaLoading'))
             : payload.status === 'ok'
-              ? (display?.windows ?? []).map((entry) => {
-                const win = entry.raw
-                // 纯余额窗口(无总量分母):展示金额与可用性,没有百分比条和重置时间。
-                if (entry.pureBalance) {
-                  const amount = entry.amount !== undefined
-                    ? formatAmount(entry.amount.value, entry.amount.unit)
-                    : '-'
-                  return h('div', { key: `${win.tier}-${entry.index}`, style: { display: 'flex', flexDirection: 'column', gap: 3 } },
-                    h('div', { style: { display: 'flex', justifyContent: 'space-between' } },
-                      h('span', null, props.t('quota')),
-                      h('strong', { style: { color: entry.empty ? STATUS_COLOR.error : STATUS_COLOR.success } }, amount)),
-                    entry.empty ? h('div', { style: { opacity: 0.7 } }, props.t('quotaBalanceEmpty')) : null)
-                }
-                // 比例/金额统一走 windowDisplayOf 的截断结果,避免两套计算不一致。
-                const remaining = entry.ratio
-                const amountText = entry.amount !== undefined
-                  ? formatAmount(entry.amount.value, entry.amount.unit)
-                  : undefined
-                const windowLabel = entry.name !== undefined
-                  ? entry.name
-                  : (win?.tier === 'balance' ? props.t('quota') : tierLabel(win?.tier))
-                const labelText = remaining === undefined && entry.name !== undefined
-                  ? entry.name
-                  : `${windowLabel}${amountText !== undefined ? ` · ${amountText}` : ''} ${props.t('quotaRemaining')}`
-                const barColor = remainingColor(remaining)
-                return h('div', { key: `${win?.tier ?? 'window'}-${win?.name ?? ''}-${entry.index}`, style: { display: 'flex', flexDirection: 'column', gap: 3 } },
-                  h('div', { style: { display: 'flex', justifyContent: 'space-between' } },
-                    h('span', null, labelText),
-                    remaining !== undefined ? h('strong', null, `${Math.round(remaining)}%`) : null),
-                  remaining !== undefined ? h('div', {
-                    style: {
-                      height: 4, borderRadius: 2,
-                      background: 'var(--dsw-alias-border-l2)',
-                      overflow: 'hidden',
-                    },
-                  }, h('div', {
-                    style: {
-                      height: '100%',
-                      width: `${Math.min(100, remaining)}%`,
-                      background: barColor,
-                    },
-                  })) : null,
-                  remaining !== undefined && entry.resetAt !== undefined && entry.resetAt > 0
-                    ? h('div', { style: { opacity: 0.6 } }, `${formatReset(entry.resetAt)} ${props.t('resetSuffix')}`)
-                    : null)
-              })
+              ? h(QuotaWindowList, { display, t: props.t })
               : h('div', { style: { opacity: 0.75 } },
                 payload.status === 'unsupported'
                   ? props.t('quotaUnsupported')
-                  : `${props.t('quotaError')}:${payload.error?.message ?? props.t('unknownError')}`),
+                  : `${props.t('quotaError')}: ${payload.error?.message ?? props.t('unknownError')}`),
         ) : null,
       )
+    }
+
+    /**
+     * 输入框额度按钮的展示模型:根据探测负载推导圆环填充比例、色调与提示数值。
+     *
+     * 与上游输入栏额度按钮同口径:按剩余比例分档,<20% 红、20%~60% 黄、
+     * >60% 绿;没有总量分母的可用余额保持中性色,只在余额耗尽或不可用时标红。
+     * 返回 undefined 表示当前不应展示按钮(尚未探测、不支持或非成功/错误负载)。
+     */
+    function quotaBarViewOf(payload) {
+      if (payload === null || payload === undefined) return undefined
+      if (payload.status === 'error') {
+        return { kind: 'error', fill: 0, tone: 'error', figure: undefined, primary: undefined, display: undefined }
+      }
+      if (payload.status !== 'ok') return undefined
+      const display = quotaDisplayOf(payload)
+      const primary = display?.primary
+      if (primary === undefined) {
+        return { kind: 'ok', fill: 0, tone: 'neutral', figure: undefined, figureKind: undefined, primary: undefined, display }
+      }
+      const ratio = primary.ratio
+      const amount = primary.amount
+      const empty = primary.empty === true
+      const fill = ratio !== undefined
+        ? Math.min(1, Math.max(0, ratio / 100))
+        : (amount !== undefined && amount.value > 0 ? 1 : 0)
+      let tone = 'neutral'
+      if (empty) tone = 'error'
+      else if (ratio !== undefined) tone = quotaToneOf(ratio)
+      else if (amount !== undefined && amount.value <= 0) tone = 'error'
+      let figure
+      let figureKind
+      if (ratio !== undefined) {
+        figureKind = 'ratio'
+        const rounded = Math.round(ratio * 10) / 10
+        figure = `${Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)}%`
+      } else if (amount !== undefined) {
+        figureKind = 'amount'
+        figure = formatAmount(amount.value, amount.unit)
+      } else if (primary.name !== undefined) {
+        figureKind = 'name'
+        figure = primary.name
+      }
+      return { kind: 'ok', fill, tone, figure, figureKind, primary, display }
+    }
+
+    /** 输入框额度按钮的色调映射:统一走 STATUS_COLOR,避免亮色下状态色对比度不足。 */
+    function quotaBarToneColor(tone) {
+      if (tone === 'ok') return STATUS_COLOR.success
+      if (tone === 'warn') return STATUS_COLOR.warn
+      if (tone === 'error') return STATUS_COLOR.error
+      return 'var(--dsw-alias-label-tertiary)'
+    }
+
+    /** 把探测负载状态映射为输入栏视图状态;未知形状保持旧状态,不误改展示。 */
+    function quotaPayloadStatus(payload, fallback) {
+      if (payload?.status === 'ok') return 'ok'
+      if (payload?.status === 'error') return 'error'
+      if (payload?.status === 'unsupported') return 'unsupported'
+      return fallback
+    }
+
+    /**
+     * 合并一次宿主只读 quotaEntry 响应。
+     * 同一供应商同一生效密钥下,本地主动探测若拿到 fetchedAt 更新的负载则保留,
+     * 避免较慢的只读轮询把刚探测到的新结果覆盖回旧值。
+     */
+    function mergeQuotaEntryView(prev, next) {
+      if (next === null || typeof next !== 'object') return prev
+      if (prev === null || prev.provider !== next.provider) return next
+      if (prev.keyId !== next.keyId) return next
+      const prevPayload = prev.payload
+      const nextPayload = next.payload
+      if (prevPayload !== undefined) {
+        const prevAt = prevPayload.fetchedAt ?? 0
+        if (nextPayload === undefined) {
+          // 宿主在本地探测结果之后才判定为“无快照”(如恢复备份清空缓存)时以宿主为准;
+          // 若该只读响应早于本地结果(乱序迟到),保留本地较新负载。
+          const checkedAt = typeof next.checkedAt === 'number' ? next.checkedAt : 0
+          if (checkedAt <= prevAt) return { ...next, status: prev.status, payload: prevPayload }
+        } else if (prevAt > (nextPayload.fetchedAt ?? 0)) {
+          return { ...next, status: prev.status, payload: prevPayload }
+        }
+      }
+      return next
+    }
+
+    /**
+     * 把一次本地 quotaKey 结果并入当前视图。
+     * 仅同供应商同生效密钥的新鲜结果(按 fetchedAt 不倒退)才覆盖,乱序迟到响应直接丢弃。
+     */
+    function mergeLocalQuotaResult(prev, provider, keyId, payload) {
+      if (prev === null || prev.provider !== provider || prev.keyId !== keyId) return prev
+      const prevAt = typeof prev.payload?.fetchedAt === 'number' ? prev.payload.fetchedAt : -1
+      const nextAt = typeof payload?.fetchedAt === 'number' ? payload.fetchedAt : -1
+      if (nextAt < prevAt) return prev
+      return { ...prev, status: quotaPayloadStatus(payload, prev.status), payload }
+    }
+
+    /** 输入框额度按钮的 14px 圆环字形:填充弧长表示剩余比例,与上游同构。 */
+    function InputQuotaGlyph(props) {
+      const fill = Math.min(1, Math.max(0, props.fill))
+      const radius = 5.5
+      const circumference = 2 * Math.PI * radius
+      const capReach = 2
+      const nominal = fill * circumference
+      const dashLen = fill >= 1 ? circumference : nominal <= capReach ? nominal : nominal - capReach
+      return h('svg', { viewBox: '0 0 14 14', width: 14, height: 14, 'aria-hidden': true, style: { display: 'block' } },
+        h('circle', {
+          cx: 7, cy: 7, r: radius, fill: 'none', stroke: 'currentColor', strokeWidth: 2, opacity: 0.22,
+        }),
+        fill > 0
+          ? h('circle', {
+            cx: 7, cy: 7, r: radius, fill: 'none', stroke: 'currentColor', strokeWidth: 2,
+            strokeLinecap: fill < 1 ? 'round' : 'butt',
+            strokeDasharray: `${dashLen.toFixed(3)} ${circumference.toFixed(3)}`,
+            transform: 'rotate(-90 7 7)',
+          })
+          : null)
+    }
+
+    /** 输入框额度面板里的窗口明细列表:与圆环弹层共用同一套展示模型。 */
+    function QuotaWindowList(props) {
+      const t = props.t
+      const display = props.display
+      return h(React.Fragment, null, (display?.windows ?? []).map((entry) => {
+        const win = entry.raw
+        // 纯余额窗口(无总量分母):展示金额与可用性,没有百分比条和重置时间。
+        if (entry.pureBalance) {
+          const amount = entry.amount !== undefined ? formatAmount(entry.amount.value, entry.amount.unit) : '-'
+          return h('div', { key: `${win?.tier ?? 'balance'}-${entry.index}`, style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+            h('div', { style: { display: 'flex', justifyContent: 'space-between' } },
+              h('span', null, t('quota')),
+              h('strong', { style: { color: entry.empty ? STATUS_COLOR.error : STATUS_COLOR.success } }, amount)),
+            entry.empty ? h('div', { style: { opacity: 0.7 } }, t('quotaBalanceEmpty')) : null)
+        }
+        const remaining = entry.ratio
+        const amountText = entry.amount !== undefined ? formatAmount(entry.amount.value, entry.amount.unit) : undefined
+        const windowLabel = entry.name !== undefined
+          ? entry.name
+          : (win?.tier === 'balance' ? t('quota') : tierLabel(win?.tier))
+        const labelText = remaining === undefined && entry.name !== undefined
+          ? entry.name
+          : `${windowLabel}${amountText !== undefined ? ` · ${amountText}` : ''} ${t('quotaRemaining')}`
+        const barColor = remainingColor(remaining)
+        return h('div', { key: `${win?.tier ?? 'window'}-${win?.name ?? ''}-${entry.index}`, style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between' } },
+            h('span', null, labelText),
+            remaining !== undefined ? h('strong', null, `${Math.round(remaining)}%`) : null),
+          remaining !== undefined
+            ? h('div', {
+              style: {
+                height: 4, borderRadius: 2,
+                background: 'var(--dsw-alias-border-l2)',
+                overflow: 'hidden',
+              },
+            }, h('div', {
+              style: {
+                height: '100%',
+                width: `${Math.min(100, remaining)}%`,
+                background: barColor,
+              },
+            }))
+            : null,
+          remaining !== undefined && entry.resetAt !== undefined && entry.resetAt > 0
+            ? h('div', { style: { opacity: 0.6 } }, `${formatReset(entry.resetAt)} ${t('resetSuffix')}`)
+            : null)
+      }))
+    }
+
+    /**
+     * 模型目录服务句柄:与 token-usage 输入栏额度按钮同样走可选注入,
+     * 用于实时读取当前会话模型芯片所选中的供应商。服务晚到时通知已挂载按钮重渲染。
+     */
+    const modelDirectory = { service: undefined, listeners: new Set() }
+
+    function setModelDirectoryService(service) {
+      modelDirectory.service = service
+      for (const listener of Array.from(modelDirectory.listeners)) {
+        try { listener() } catch { /* 单个订阅者异常不影响其他订阅者 */ }
+      }
+    }
+
+    /** 订阅当前会话模型芯片的实时选择(供应商/模型)。服务缺失或作用域不可解析时返回 undefined。 */
+    function useChipSelection(sessionId) {
+      const [, setRevision] = useState(0)
+      const service = modelDirectory.service
+      const scopeKey = `${typeof sessionId === 'string' ? sessionId : ''}\t${service === undefined ? '0' : '1'}`
+      const read = () => {
+        if (typeof sessionId !== 'string' || sessionId === '' || service === undefined) return undefined
+        try {
+          return service.directoryFor(sessionId)?.store?.getSnapshot?.()?.current ?? undefined
+        } catch {
+          return undefined
+        }
+      }
+      const [cached, setCached] = useState(() => ({ scopeKey, selection: read() }))
+      useEffect(() => {
+        const listener = () => setRevision(value => value + 1)
+        modelDirectory.listeners.add(listener)
+        // 监听注册前服务可能刚到达且无人通知:注册后主动重读一次,补齐通知窗口。
+        setRevision(value => value + 1)
+        return () => { modelDirectory.listeners.delete(listener) }
+      }, [])
+      useEffect(() => {
+        const next = { scopeKey, selection: read() }
+        setCached(next)
+        if (typeof sessionId !== 'string' || sessionId === '' || service === undefined) return undefined
+        let store
+        try {
+          store = service.directoryFor(sessionId)?.store
+        } catch {
+          return undefined
+        }
+        if (store === null || store === undefined || typeof store.subscribe !== 'function') return undefined
+        return store.subscribe(() => { setCached({ scopeKey, selection: read() }) })
+      }, [sessionId, service]) // eslint-disable-line react-hooks/exhaustive-deps
+      // 会话或服务已切换但 effect 尚未提交时,直接按当前作用域读取,首帧不返回旧会话的选择。
+      return cached.scopeKey === scopeKey ? cached.selection : read()
+    }
+
+    /**
+     * 输入栏额度按钮:注册在 `conversation.input.right` 槽位(模型芯片左侧)。
+     *
+     * 跟随当前会话模型芯片所选供应商,只读轮询本插件宿主 `quotaEntry` 得到的
+     * 当前生效密钥快照;首次无快照补查一次,点击打开/手动刷新时调用 `quotaKey`,
+     * 面板打开期间每 60 秒跟随刷新,关闭即停。
+     * 未纳管、关闭探测、无适配器、无生效密钥或不支持时自动隐藏,不占工具栏。
+     * 点击打开明细弹层(复用 Popover),悬停用原生 title 给出供应商与剩余数值。
+     */
+    function InputQuotaButton(props) {
+      const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : ''
+      const translate = typeof props?.t === 'function' ? props.t : t
+      const narrow = useNarrowScreen()
+      const selection = useChipSelection(sessionId)
+      const provider = typeof selection?.provider === 'string' ? selection.provider : ''
+      const [view, setView] = useState(null)
+      const [open, setOpen] = useState(false)
+      const [refreshing, setRefreshing] = useState(false)
+      const rootRef = useRef(null)
+      const triggerRef = useRef(null)
+      const panelRef = useRef(null)
+      const refreshSeqRef = useRef(0)
+
+      // 供应商切换:清空旧快照并自适应轮询只读视图;隐藏态降频、页面不可见时暂停请求。
+      useEffect(() => {
+        setView(null)
+        setOpen(false)
+        setRefreshing(false)
+        refreshSeqRef.current += 1
+        if (provider === '') return undefined
+        let cancelled = false
+        let timer
+        let controller
+        let inFlight = false
+        const schedule = (ms) => {
+          if (cancelled) return
+          timer = setTimeout(tick, ms)
+        }
+        const tick = () => {
+          if (cancelled || inFlight) return
+          timer = undefined
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            schedule(60000)
+            return
+          }
+          inFlight = true
+          controller = new AbortController()
+          api('quotaEntry', { provider }, { signal: controller.signal }).then((next) => {
+            if (cancelled) return
+            inFlight = false
+            setView((prev) => mergeQuotaEntryView(prev, next))
+            const status = next?.status
+            // 可见可展示态 15 秒同步;隐藏/不支持等状态 60 秒低频探测即可。
+            schedule(status === 'ok' || status === 'error' || status === 'pending' ? 15000 : 60000)
+          }).catch(() => {
+            inFlight = false
+            if (!cancelled) schedule(30000)
+          })
+        }
+        const onVisibility = () => {
+          if (cancelled) return
+          if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') {
+            if (timer !== undefined) clearTimeout(timer)
+            timer = undefined
+            tick()
+          }
+        }
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+        void tick()
+        return () => {
+          cancelled = true
+          if (timer !== undefined) clearTimeout(timer)
+          if (controller !== undefined) controller.abort()
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+        }
+      }, [provider])
+
+      const activeKeyId = view !== null && view.provider === provider && typeof view.keyId === 'string' ? view.keyId : undefined
+      const activeStatus = view !== null && view.provider === provider ? view.status : undefined
+
+      // 生效密钥已知时:无快照立即补查一次(false 可吃宿主 60 秒 TTL);
+      // 面板打开期间每 60 秒跟随刷新,关闭即停,避免与宿主后台探测重复打厂商接口。
+      useEffect(() => {
+        if (provider === '' || activeKeyId === undefined) return undefined
+        if (activeStatus !== 'pending' && activeStatus !== 'ok' && activeStatus !== 'error') return undefined
+        if (activeStatus !== 'pending' && !open) return undefined
+        let cancelled = false
+        const controller = new AbortController()
+        const run = (force) => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          api('quotaKey', { provider, keyId: activeKeyId, force }, { signal: controller.signal }).then((result) => {
+            if (cancelled || result?.ok !== true || result.payload === undefined) return
+            setView((prev) => mergeLocalQuotaResult(prev, provider, activeKeyId, result.payload))
+          }).catch(() => { /* 自动刷新失败保持旧快照;用户仍可点击刷新重试 */ })
+        }
+        if (activeStatus === 'pending') void run(false)
+        const timer = open && activeStatus !== 'pending'
+          ? setInterval(() => { void run(false) }, 60000)
+          : undefined
+        return () => {
+          cancelled = true
+          if (timer !== undefined) clearInterval(timer)
+          controller.abort()
+        }
+      }, [provider, activeKeyId, activeStatus, open]) // eslint-disable-line react-hooks/exhaustive-deps
+
+      const current = view !== null && view.provider === provider ? view : null
+      const payload = current?.payload
+      const barView = current !== null && (current.status === 'ok' || current.status === 'error')
+        ? quotaBarViewOf(payload)
+        : undefined
+      const visible = current !== null && barView !== undefined
+
+      useEffect(() => {
+        if (!visible && open) setOpen(false)
+      }, [visible, open])
+
+      // 打开后把焦点移入 dialog 面板,键盘/读屏不必穿过整个文档才够到刷新按钮。
+      useEffect(() => {
+        if (!open) return
+        const node = panelRef.current
+        if (node !== null && typeof node.focus === 'function') {
+          try { node.focus({ preventScroll: true }) } catch { /* 非标准焦点环境忽略 */ }
+        }
+      }, [open])
+
+      // Esc 关闭时把焦点归还触发按钮;点击外部关闭不抢回输入焦点。
+      useEffect(() => {
+        if (!open) return undefined
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape' || event.defaultPrevented === true) return
+          const trigger = triggerRef.current
+          if (trigger !== null && typeof trigger.focus === 'function') {
+            try { trigger.focus({ preventScroll: true }) } catch { /* 非标准焦点环境忽略 */ }
+          }
+        }
+        document.addEventListener('keydown', onKeyDown)
+        return () => document.removeEventListener('keydown', onKeyDown)
+      }, [open])
+
+      const refresh = (force) => {
+        if (provider === '' || activeKeyId === undefined) return
+        // 请求代次:只有最新一次刷新有权清忙碌态,避免旧请求的 finally 提前解除新请求的禁用。
+        const seq = refreshSeqRef.current + 1
+        refreshSeqRef.current = seq
+        setRefreshing(true)
+        api('quotaKey', { provider, keyId: activeKeyId, force }).then((result) => {
+          if (seq !== refreshSeqRef.current) return
+          if (result?.ok !== true || result.payload === undefined) return
+          setView((prev) => mergeLocalQuotaResult(prev, provider, activeKeyId, result.payload))
+        }).catch(() => { /* 刷新失败保留旧值;最近一次探测结果与错误仍由下一次响应更新 */ }).finally(() => {
+          if (seq === refreshSeqRef.current) setRefreshing(false)
+        })
+      }
+
+      if (!visible || current === null || barView === undefined) return null
+
+      const displayName = typeof current.displayName === 'string' && current.displayName !== ''
+        ? current.displayName
+        : provider
+      let triggerTitle = `${displayName} · ${translate('quota')}`
+      if (barView.kind === 'error') {
+        const message = payload?.error?.message
+        triggerTitle = typeof message === 'string' && message !== ''
+          ? `${displayName} · ${translate('quotaError')}: ${message}`
+          : `${displayName} · ${translate('quotaError')}`
+      } else if (barView.figure === undefined) {
+        triggerTitle = `${displayName} · ${translate('quota')}`
+      } else if (barView.figureKind === 'amount') {
+        triggerTitle = `${displayName} · ${translate('quota')} ${barView.figure}`
+      } else if (barView.figureKind === 'name') {
+        triggerTitle = `${displayName} · ${barView.figure}`
+      } else {
+        triggerTitle = `${displayName} · ${translate('quotaRemaining')} ${barView.figure}`
+      }
+
+      const panel = open
+        ? h(Popover, {
+          minWidth: 250,
+          anchorRef: rootRef,
+          narrow,
+          centered: true,
+          role: 'dialog',
+          ariaLabel: `${displayName} · ${translate('quota')}`,
+          panelRef,
+          onClose: () => setOpen(false),
+        },
+        h(NarrowContext.Provider, { value: narrow },
+          h(React.Fragment, null,
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 } },
+              h('strong', {
+                style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              }, displayName,
+              payload?.status === 'ok' && payload.planTier !== undefined
+                ? h('span', { style: { opacity: 0.65, fontWeight: 'normal' } }, ` · ${payload.planTier}`)
+                : null),
+              h('div', { style: { flex: 1 } }),
+              h(IconButton, {
+                icon: 'refresh',
+                title: translate('quotaRefresh'),
+                disabled: refreshing,
+                busy: refreshing,
+                onClick: () => refresh(true),
+              })),
+            h('div', {
+              style: {
+                display: 'flex', alignItems: 'baseline', justifyContent: 'space-between',
+                gap: 8, fontSize: 11, opacity: 0.65, minWidth: 0,
+              },
+            },
+            h('span', {
+              style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              title: current.alias,
+            }, `${translate('currentKey')}: ${current.alias ?? '-'}`),
+            typeof payload?.fetchedAt === 'number'
+              ? h('span', { style: { flex: 'none' } }, `${translate('quotaFetchedAt')}: ${new Date(payload.fetchedAt).toLocaleTimeString()}`)
+              : null),
+            payload?.status === 'error'
+              ? h('div', { role: 'alert', style: { color: STATUS_COLOR.error, lineHeight: 1.5, overflowWrap: 'anywhere' } },
+                `${translate('quotaError')}: ${payload?.error?.message ?? translate('unknownError')}`)
+              : h(QuotaWindowList, { display: barView.display, t: translate }))))
+        : null
+
+      return h('span', { ref: rootRef, style: { position: 'relative', display: 'inline-flex', flex: 'none' } },
+        h('button', {
+          ref: triggerRef,
+          type: 'button',
+          'aria-haspopup': 'dialog',
+          'aria-expanded': open,
+          'aria-label': triggerTitle,
+          title: triggerTitle,
+          onClick: () => {
+            if (!open) {
+              setOpen(true)
+              // 打开即刷新(宿主 60 秒 TTL 缓存兜底),与上游输入栏额度按钮交互一致。
+              refresh(false)
+            } else {
+              setOpen(false)
+            }
+          },
+          style: {
+            display: 'grid',
+            placeItems: 'center',
+            flex: 'none',
+            width: 28,
+            height: 28,
+            padding: 0,
+            border: 'none',
+            borderRadius: 999,
+            background: open ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent',
+            color: quotaBarToneColor(barView.tone),
+            cursor: 'pointer',
+          },
+        }, h(InputQuotaGlyph, { fill: barView.fill })),
+        panel)
     }
 
     /**
@@ -1218,11 +1670,12 @@ window.__ModuleLoader__.load({
     }
     /** 同源 API 路径与统一调用;返回数据或抛出错误消息。 */
     const apiPath = '/dsh-key-managment/api'
-    async function api(action, params = {}) {
+    async function api(action, params = {}, options = {}) {
       const response = await fetch(apiPath, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ action, ...params }),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
       })
       const payload = await response.json().catch(() => null)
       if (payload === null || payload.ok !== true) {
@@ -3182,6 +3635,23 @@ window.__ModuleLoader__.load({
           id: 'dsh-key-managment',
           order: 50,
         }, safe(PoolButton)))
+
+        // 输入栏右侧(模型芯片左边):当前会话所选供应商的额度圆环按钮。
+        // modelDirectories 走可选注入并挂到句柄;服务缺失时组件自门控隐藏,
+        // 晚到/释放时通过句柄通知已挂载组件重渲染。
+        ctx.inject(['modelDirectories'], (scope) => {
+          const service = scope.modelDirectories
+          setModelDirectoryService(service)
+          scope.effect(() => () => {
+            if (modelDirectory.service === service) setModelDirectoryService(undefined)
+          }, 'dsh-key-managment: model directory seam')
+        })
+        ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+          name: 'conversation.input.right',
+          id: 'dsh-key-managment-quota',
+          order: 10,
+          locale: 'dsh-key-managment',
+        }, safe(InputQuotaButton)))
 
         // 设置页供应商卡片:逐命名空间注册"已纳入管理"徽标。
         ctx.slots.inject('settings.models.provider-card', () => {
